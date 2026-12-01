@@ -1,24 +1,37 @@
-
+import logging
 import re
+import shutil
 import uuid
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from app import settings
 from app.database import (
     get_connection,
+    get_device_id,
     list_database_identities,
+    vector_to_blob,
+    vectors_to_blob,
 )
-from app.services.recognition import load_recognition_resources
+from app.services import gallery
+from app.services.recognition import (
+    _largest_face,
+    _unit_embedding,
+    assess_quality,
+    load_recognition_resources,
+)
 
+
+logger = logging.getLogger("facialiq")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STORAGE_DIR = PROJECT_ROOT / "storage" / "registered_faces"
 
 
 def _safe_id(name):
-    """Create a filesystem-safe identity ID."""
+    """Create a filesystem-safe prefix for an identity ID."""
     base = re.sub(
         r"[^a-zA-Z0-9_-]+",
         "_",
@@ -28,7 +41,18 @@ def _safe_id(name):
     if not base:
         raise ValueError("Name must contain letters or numbers.")
 
-    return base[:60]
+    return base[:30]
+
+
+MAX_TEXT = 300
+
+
+def _clean_text(value, label):
+    """Plain text only: no control characters, trimmed, length-limited."""
+    text = "".join(ch for ch in str(value or "") if ch == " " or ch.isprintable()).strip()
+    if len(text) > MAX_TEXT:
+        raise ValueError(f"{label} must be at most {MAX_TEXT} characters.")
+    return text
 
 
 def list_registered():
@@ -36,139 +60,253 @@ def list_registered():
     return [
         {
             "id": item["id"],
+            "number": item["person_number"],
+            "photos": item["photos"],
             "name": item["name"],
+            "address": item["address"],
+            "remarks": item["remarks"],
         }
         for item in list_database_identities()
     ]
 
 
-def register_person(name, image):
-    """Register a person using SQLite as the identity source of truth."""
+def get_remarks(person_id):
+    """The greeting / remarks text and number of one person."""
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT remarks, person_number FROM identities WHERE id = ? AND deleted = 0",
+            (person_id,),
+        ).fetchone()
+    if row is None:
+        return {"remarks": "", "number": None}
+    return {"remarks": row["remarks"] or "", "number": row["person_number"]}
+
+
+def update_details(person_id, address=None, remarks=None):
+    """Change a person's address and/or remarks. None = leave as it is."""
+    new_address = None if address is None else _clean_text(address, "Address")
+    new_remarks = None if remarks is None else _clean_text(remarks, "Remarks")
+
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT id, COALESCE(address, '') AS address, COALESCE(remarks, '') AS remarks "
+            "FROM identities WHERE lower(id) = lower(?) AND deleted = 0",
+            (person_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError("Registered identity not found.")
+
+        final_address = row["address"] if new_address is None else new_address
+        final_remarks = row["remarks"] if new_remarks is None else new_remarks
+        connection.execute(
+            """
+            UPDATE identities
+            SET address = ?, remarks = ?, dirty = 1, updated_at = ?, origin_device = ?
+            WHERE id = ?
+            """,
+            (final_address, final_remarks, settings.iso_utc_ms(), get_device_id(), row["id"]),
+        )
+
+    return {
+        "message": "Details saved.",
+        "id": row["id"],
+        "address": final_address,
+        "remarks": final_remarks,
+    }
+
+
+def create_identity(name, embedding, image=None, address="", remarks="", extras=None, images=None):
+    """Store a new person: embedding in the database, optional face photo(s) on disk.
+
+    `embedding` is the main vector (the average of the photos when there are
+    several). `extras` are the individual photos' vectors; `images` the photos.
+
+    The id is the name plus a random part, so two computers can never create
+    the same id. A face that already matches a registered person is refused
+    (the same name is fine: two different people can share a name).
+    """
     if not name or not name.strip():
         raise ValueError("Name is required.")
 
     clean_name = name.strip()
-    safe_id = _safe_id(clean_name)
+    prefix = _safe_id(clean_name)
+    clean_address = _clean_text(address, "Address")
+    clean_remarks = _clean_text(remarks, "Remarks")
 
-    resources = load_recognition_resources()
-    model = resources["model"]
-
-    if image is None or image.size == 0:
-        raise ValueError("The uploaded image is empty or invalid.")
-
-    faces = model.get(image)
-
-    if not faces:
-        raise ValueError("No face detected. Try a clearer face image.")
-
-    face = max(
-        faces,
-        key=lambda f: (f.bbox[2] - f.bbox[0])
-        * (f.bbox[3] - f.bbox[1]),
-    )
-
-    embedding = np.asarray(face.embedding, dtype=np.float32)
+    embedding = np.asarray(embedding, dtype=np.float32).reshape(-1)
     norm = np.linalg.norm(embedding)
-
-    if norm == 0:
+    if embedding.shape != (512,) or not np.isfinite(norm) or norm == 0:
         raise ValueError("Could not create a valid face embedding.")
-
     embedding = embedding / norm
 
-    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    extra_blob = None
+    if extras is not None and len(extras) > 1:
+        cleaned = []
+        for vector in extras:
+            vector = np.asarray(vector, dtype=np.float32).reshape(-1)
+            n = np.linalg.norm(vector)
+            if vector.shape != (512,) or not np.isfinite(n) or n == 0:
+                raise ValueError("Could not create a valid face embedding.")
+            cleaned.append(vector / n)
+        extra_blob = vectors_to_blob(cleaned[: settings.MAX_PHOTOS])
 
-    # Use a unique folder ID so different names that sanitize to the
-    # same value cannot accidentally overwrite another person's files.
-    person_id = safe_id
+    closest = gallery.search(embedding, 1)
+    if closest and closest[0]["similarity"] >= settings.DUPLICATE_FACE_SIMILARITY:
+        raise ValueError(
+            f"This face already looks registered as '{closest[0]['name']}'."
+        )
+
+    person_id = f"{prefix}_{uuid.uuid4().hex}"
+    device_id = get_device_id()
     person_dir = STORAGE_DIR / person_id
+    image_path = embedding_path = ""
 
-    with get_connection() as connection:
-        existing = connection.execute(
-            "SELECT id FROM identities WHERE lower(id) = lower(?)",
-            (person_id,),
-        ).fetchone()
-
-        if existing:
-            # Preserve the existing registration and its files.
-            raise ValueError("This identity is already registered.")
-
-        if person_dir.exists():
-            # Never overwrite files left by an earlier or partial attempt.
-            person_id = f"{safe_id}_{uuid.uuid4().hex[:8]}"
-            person_dir = STORAGE_DIR / person_id
-
-        image_path = person_dir / "face.jpg"
-        embedding_path = person_dir / "embedding.npy"
-
-        person_dir.mkdir(parents=False, exist_ok=False)
-
-        try:
-            if not cv2.imwrite(str(image_path), image):
+    try:
+        if image is not None:
+            STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+            person_dir.mkdir(parents=False, exist_ok=False)
+            if not cv2.imwrite(str(person_dir / "face.jpg"), image):
                 raise ValueError("Could not save the face image.")
+            for number, extra_image in enumerate(images or [], start=1):
+                if extra_image is not image:
+                    cv2.imwrite(str(person_dir / f"face_{number}.jpg"), extra_image)
+            np.save(person_dir / "embedding.npy", embedding)  # backup copy
+            image_path = str((person_dir / "face.jpg").relative_to(PROJECT_ROOT))
+            embedding_path = str((person_dir / "embedding.npy").relative_to(PROJECT_ROOT))
 
-            np.save(embedding_path, embedding)
-
-            relative_image = str(
-                image_path.relative_to(PROJECT_ROOT)
-            )
-            relative_embedding = str(
-                embedding_path.relative_to(PROJECT_ROOT)
-            )
-
+        now = settings.iso_utc_ms()
+        with get_connection() as connection:
             connection.execute(
                 """
                 INSERT INTO identities (
-                    id, name, image_path, embedding_path
+                    id, name, image_path, embedding_path, created_at,
+                    embedding, site_id, updated_at, deleted, dirty, origin_device,
+                    address, remarks, person_number, extra_embeddings
                 )
-                VALUES (?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?,
+                        (SELECT COALESCE(MAX(person_number), 0) + 1 FROM identities), ?)
                 """,
                 (
-                    person_id,
-                    clean_name,
-                    relative_image,
-                    relative_embedding,
+                    person_id, clean_name, image_path, embedding_path, now,
+                    vector_to_blob(embedding), settings.SITE_ID, now, device_id,
+                    clean_address, clean_remarks, extra_blob,
                 ),
             )
+    except Exception:
+        # Remove files created by this attempt if registration fails.
+        shutil.rmtree(person_dir, ignore_errors=True)
+        raise
 
-        except Exception:
-            # Remove files created by this attempt if registration fails.
-            for path in (image_path, embedding_path):
-                try:
-                    if path.exists():
-                        path.unlink()
-                except OSError:
-                    pass
+    gallery.invalidate()
 
-            try:
-                person_dir.rmdir()
-            except OSError:
-                pass
-
-            raise
+    with get_connection() as connection:
+        number = connection.execute(
+            "SELECT person_number FROM identities WHERE id = ?", (person_id,)
+        ).fetchone()[0]
 
     return {
         "message": "Identity registered successfully.",
         "id": person_id,
+        "number": number,
         "name": clean_name,
+        "address": clean_address,
+        "remarks": clean_remarks,
+        "photos": 1 if extra_blob is None else len(extras[: settings.MAX_PHOTOS]),
     }
 
 
+def register_person(name, image, address="", remarks=""):
+    """Register a person from one photo (largest face)."""
+    return register_person_photos(name, [image], address, remarks)
+
+
+def register_person_photos(name, images, address="", remarks=""):
+    """Register a person from 1 to 5 photos taken from different angles.
+
+    Every photo must show a clear face. Their embeddings are averaged into one
+    main vector (what the cloud stores); each photo's own vector is kept too,
+    so recognition can match whichever angle the camera sees.
+    """
+    if not name or not name.strip():
+        raise ValueError("Name is required.")
+
+    images = [im for im in (images or []) if im is not None and im.size > 0]
+    if not images:
+        raise ValueError("The uploaded image is empty or invalid.")
+    if len(images) > settings.MAX_PHOTOS:
+        raise ValueError(f"At most {settings.MAX_PHOTOS} photos can be used.")
+
+    model = load_recognition_resources()["model"]
+
+    embeddings = []
+    for number, image in enumerate(images, start=1):
+        label = f"Photo {number}: " if len(images) > 1 else ""
+        faces = model.get(image)
+
+        if not faces:
+            raise ValueError(label + "No face detected. Try a clearer face image.")
+
+        face = _largest_face(faces)
+
+        # A stored face should be a good one: it is what everyone is matched
+        # against. Turned heads are fine here: different angles are the point.
+        problem = assess_quality(image, face, allow_turn=len(images) > 1)
+        if problem:
+            raise ValueError(
+                label + "This photo is not good enough to register. " + problem["message"]
+            )
+
+        embeddings.append(_unit_embedding(face))
+
+    return create_identity_from_embeddings(name, embeddings, images, address, remarks)
+
+
+def combine_embeddings(embeddings):
+    """Average of several photos' vectors, after checking they are one person."""
+    matrix = np.stack([np.asarray(e, dtype=np.float32) for e in embeddings])
+    mean = matrix.mean(axis=0)
+    norm = np.linalg.norm(mean)
+    if not np.isfinite(norm) or norm == 0:
+        raise ValueError("Could not combine the photos.")
+    mean = mean / norm
+
+    # Each photo is compared with the average of all the OTHER photos, so one
+    # photo of a different person cannot hide inside the average.
+    if len(matrix) > 1:
+        for number, vector in enumerate(matrix, start=1):
+            others = np.delete(matrix, number - 1, axis=0).mean(axis=0)
+            n = np.linalg.norm(others)
+            if n == 0 or float(vector @ (others / n)) < settings.PHOTO_CONSISTENCY:
+                raise ValueError(
+                    f"Photo {number} does not look like the same person as the others. "
+                    "Take all photos of one person."
+                )
+    return mean
+
+
+def create_identity_from_embeddings(name, embeddings, images, address="", remarks=""):
+    mean = combine_embeddings(embeddings)
+    return create_identity(
+        name,
+        mean,
+        images[0],
+        address,
+        remarks,
+        extras=embeddings if len(embeddings) > 1 else None,
+        images=images,
+    )
+
+
 def delete_person(person_id):
-    """
-    Delete a registered identity and its files.
+    """Delete a person.
 
-    Files are moved to a temporary quarantine directory first.
-    The database record is removed only after the file move succeeds.
+    The row stays as a "tombstone" (name kept for attendance history, the
+    embedding removed) so the deletion also reaches the other computers and
+    the cloud. The face photo is deleted from this computer.
     """
-    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-
     with get_connection() as connection:
         person = connection.execute(
-            """
-            SELECT id, name, image_path, embedding_path
-            FROM identities
-            WHERE lower(id) = lower(?)
-            """,
+            "SELECT id FROM identities WHERE lower(id) = lower(?) AND deleted = 0",
             (person_id,),
         ).fetchone()
 
@@ -176,45 +314,24 @@ def delete_person(person_id):
             raise KeyError("Registered identity not found.")
 
         actual_id = person["id"]
-        person_dir = STORAGE_DIR / actual_id
-
-        # Validate the directory is inside the registered-face storage.
-        if person_dir.resolve().parent != STORAGE_DIR.resolve():
-            raise ValueError("Invalid registered identity storage path.")
-
-        quarantine_dir = STORAGE_DIR / (
-            f".delete_{actual_id}_{uuid.uuid4().hex}"
+        connection.execute(
+            """
+            UPDATE identities
+            SET deleted = 1, embedding = NULL, extra_embeddings = NULL, address = '', remarks = '',
+                dirty = 1, updated_at = ?, origin_device = ?
+            WHERE id = ?
+            """,
+            (settings.iso_utc_ms(), get_device_id(), actual_id),
         )
 
-        moved = False
+    gallery.invalidate()
 
-        try:
-            if person_dir.exists():
-                person_dir.rename(quarantine_dir)
-                moved = True
-
-            connection.execute(
-                "DELETE FROM identities WHERE id = ?",
-                (actual_id,),
-            )
-
-        except Exception:
-            # Restore the directory if the database deletion fails.
-            if moved and quarantine_dir.exists():
-                quarantine_dir.rename(person_dir)
-            raise
-
-    # The database transaction is complete. Clean up quarantined files.
-    if moved:
-        for path in quarantine_dir.iterdir():
-            if path.is_file():
-                path.unlink()
-            elif path.is_dir():
-                raise RuntimeError(
-                    "Unexpected subdirectory in identity storage; "
-                    "manual cleanup is required."
-                )
-        quarantine_dir.rmdir()
+    person_dir = STORAGE_DIR / actual_id
+    try:
+        if person_dir.exists() and person_dir.resolve().parent == STORAGE_DIR.resolve():
+            shutil.rmtree(person_dir)
+    except OSError as exc:
+        logger.warning("Could not remove files of %s: %s", actual_id, exc)
 
     return {
         "message": "Identity deleted successfully.",

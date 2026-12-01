@@ -1,0 +1,45 @@
+# ---- Python ----
+arcface_env/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.bak
+*.bak2
+
+# ---- Node / frontend ----
+node_modules/
+frontend/dist/
+
+# ---- PRIVATE DATA: never publish ----
+# Registered faces, embeddings of real people and the attendance database
+storage/
+*.db
+.env
+.env.*
+!.env.example
+
+# ---- Large datasets and backups ----
+dataset/
+*.zip
+_to_delete/
+archive/
+
+# ---- Embeddings: keep only the main gallery so the project can run ----
+# (delete the next two lines if you do not want to publish it)
+embeddings/*
+!embeddings/gallery_embeddings.npz
+
+# ---- Results: keep tables, skip images ----
+results/**/*.jpg
+results/**/*.jpeg
+results/**/*.png
+results/*.jpg
+results/*.png
+results/backups/
+
+# ---- Editor / OS ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,12 +1,25 @@
+
+import logging
 import sqlite3
+import uuid
 from pathlib import Path
 from contextlib import contextmanager
+
+import numpy as np
+
+from app import settings
+
+logger = logging.getLogger("facialiq")
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 STORAGE_DIR = PROJECT_ROOT / "storage" / "registered_faces"
 DATABASE_DIR = PROJECT_ROOT / "storage" / "database"
 DATABASE_FILE = DATABASE_DIR / "facialiq.db"
+
+if settings.DB_FILE_OVERRIDE:
+    DATABASE_FILE = Path(settings.DB_FILE_OVERRIDE)
+    DATABASE_DIR = DATABASE_FILE.parent
 
 
 
@@ -23,6 +36,7 @@ def get_connection():
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
 
         with connection:
             yield connection
@@ -30,40 +44,306 @@ def get_connection():
         connection.close()
 
 
-def initialize_database():
-    """Create the identity table if it does not already exist."""
+_IDENTITY_COLUMNS = {
+    # 512 float32 values, unit length. NULL for a deleted person.
+    "embedding": "BLOB",
+    "site_id": "TEXT",
+    # UTC time of the last change; the newest change wins when merging.
+    "updated_at": "TEXT",
+    # A deleted person stays as a "tombstone" so the delete can sync.
+    "deleted": "INTEGER NOT NULL DEFAULT 0",
+    # 1 = changed here and not yet uploaded to the cloud.
+    "dirty": "INTEGER NOT NULL DEFAULT 0",
+    "origin_device": "TEXT",
+    "sync_status": "TEXT",
+    # Optional details typed at registration (plain text).
+    "address": "TEXT",
+    "remarks": "TEXT",
+    # Short whole number shown to people (1, 2, 3 ...). Unique per site; the
+    # cloud fixes a clash between two computers when they sync.
+    "person_number": "INTEGER",
+    # The individual photos' embeddings (1 to 5 vectors of 512 float32, joined
+    # together). `embedding` holds their average, which the cloud uses.
+    "extra_embeddings": "BLOB",
+}
+
+
+def _create_tables(connection):
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identities (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            image_path TEXT NOT NULL,
+            embedding_path TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            )
+        )
+        """
+    )
+
+    # Old per-day table. No longer written; its rows are converted into
+    # sightings once (see _migrate_old_attendance) and then left untouched.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS attendance (
+            person_id TEXT NOT NULL,
+            person_name TEXT NOT NULL,
+            day TEXT NOT NULL,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            visits INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (person_id, day)
+        )
+        """
+    )
+
+    # Every time a registered person was seen. Append-only, so data from
+    # many computers can be merged by simply taking the union of the ids.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sightings (
+            id TEXT PRIMARY KEY,
+            person_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            site_id TEXT NOT NULL,
+            seen_at TEXT NOT NULL,
+            similarity REAL,
+            synced INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sightings_seen ON sightings (seen_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sightings_person ON sightings (person_id, seen_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sightings_pending ON sightings (synced) WHERE synced = 0"
+    )
+
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+
+    # Times a registered person's face was recognised but judged fake.
+    # Kept on this computer only (not synced).
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS spoof_events (
+            id TEXT PRIMARY KEY,
+            seen_at TEXT NOT NULL,
+            site_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            person_id TEXT,
+            person_name TEXT,
+            similarity REAL,
+            real_score REAL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spoof_seen ON spoof_events (seen_at)"
+    )
+
+
+def _ensure_columns(connection):
+    existing = {
+        row["name"] for row in connection.execute("PRAGMA table_info(identities)")
+    }
+    for name, ddl in _IDENTITY_COLUMNS.items():
+        if name not in existing:
+            connection.execute(f"ALTER TABLE identities ADD COLUMN {name} {ddl}")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_identities_dirty ON identities (dirty) WHERE dirty = 1"
+    )
+
+
+def get_meta(connection, key, default=None):
+    row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_meta(connection, key, value):
+    connection.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+
+
+def get_device_id():
+    """A random id that identifies this computer. Created once and kept."""
     with get_connection() as connection:
         connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS identities (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                image_path TEXT NOT NULL,
-                embedding_path TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT (
-                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                )
-            )
-            """
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
+        device_id = get_meta(connection, "device_id")
+        if not device_id:
+            device_id = uuid.uuid4().hex
+            set_meta(connection, "device_id", device_id)
+        return device_id
 
-        # One row per person per day. Rows are kept even if the person is
-        # later removed, so attendance history is not lost.
+
+def vector_to_blob(vector):
+    return np.asarray(vector, dtype="<f4").reshape(-1).tobytes()
+
+
+def vectors_to_blob(vectors):
+    """Several 512-number vectors -> one blob."""
+    matrix = np.asarray(vectors, dtype="<f4").reshape(-1, 512)
+    return matrix.tobytes()
+
+
+def blob_to_vectors(blob):
+    """The inverse of vectors_to_blob: a (n, 512) array, n >= 1."""
+    matrix = np.frombuffer(blob, dtype="<f4")
+    if matrix.size == 0 or matrix.size % 512 != 0 or matrix.size // 512 > 8:
+        raise ValueError("Stored photo embeddings have the wrong size.")
+    return matrix.reshape(-1, 512)
+
+
+def blob_to_vector(blob):
+    vector = np.frombuffer(blob, dtype="<f4")
+    if vector.shape != (512,):
+        raise ValueError("Stored embedding has the wrong size.")
+    return vector
+
+
+def _migrate_legacy_embeddings(connection, device_id):
+    """Move embeddings that only exist as .npy files into the database."""
+    rows = connection.execute(
+        """
+        SELECT id, embedding_path, created_at FROM identities
+        WHERE deleted = 0 AND embedding IS NULL AND embedding_path != ''
+        """
+    ).fetchall()
+
+    moved = 0
+    for row in rows:
+        path = PROJECT_ROOT / row["embedding_path"]
+        try:
+            vector = np.asarray(np.load(path, allow_pickle=False), dtype=np.float32).reshape(-1)
+            norm = np.linalg.norm(vector)
+            if vector.shape != (512,) or not np.isfinite(norm) or norm == 0:
+                raise ValueError("bad embedding")
+        except (OSError, ValueError) as exc:
+            logger.warning("Skipping embedding of %s: %s", row["id"], exc)
+            continue
+
         connection.execute(
             """
-            CREATE TABLE IF NOT EXISTS attendance (
-                person_id TEXT NOT NULL,
-                person_name TEXT NOT NULL,
-                day TEXT NOT NULL,
-                first_seen TEXT NOT NULL,
-                last_seen TEXT NOT NULL,
-                visits INTEGER NOT NULL DEFAULT 1,
-                PRIMARY KEY (person_id, day)
-            )
-            """
+            UPDATE identities
+            SET embedding = ?, site_id = COALESCE(site_id, ?),
+                updated_at = COALESCE(updated_at, ?),
+                origin_device = COALESCE(origin_device, ?), dirty = 1
+            WHERE id = ?
+            """,
+            (
+                vector_to_blob(vector / norm),
+                settings.SITE_ID,
+                row["created_at"],
+                device_id,
+                row["id"],
+            ),
         )
+        moved += 1
+
+    # Rows of the new kind that still lack a site (should not happen).
+    connection.execute(
+        "UPDATE identities SET site_id = ? WHERE site_id IS NULL", (settings.SITE_ID,)
+    )
+    connection.execute(
+        "UPDATE identities SET updated_at = created_at WHERE updated_at IS NULL"
+    )
+    return moved
+
+
+def _migrate_old_attendance(connection, device_id):
+    """Turn old first/last-seen rows into sightings (once)."""
+    if get_meta(connection, "attendance_migrated") == "1":
+        return 0
+
+    from datetime import datetime
+
+    rows = connection.execute(
+        "SELECT person_id, first_seen, last_seen FROM attendance"
+    ).fetchall()
+
+    added = 0
+    for row in rows:
+        for stamp in {row["first_seen"], row["last_seen"]}:
+            try:
+                utc = settings.iso_utc(settings.local_to_utc(datetime.fromisoformat(stamp)))
+            except ValueError:
+                continue
+            # A fixed id makes a repeated migration harmless.
+            sighting_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{device_id}/{row['person_id']}/{utc}"))
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO sightings
+                    (id, person_id, device_id, site_id, seen_at, similarity, synced)
+                VALUES (?, ?, ?, ?, ?, NULL, 0)
+                """,
+                (sighting_id, row["person_id"], device_id, settings.SITE_ID, utc),
+            )
+            added += cursor.rowcount
+
+    set_meta(connection, "attendance_migrated", "1")
+    return added
+
+
+def _assign_missing_numbers(connection):
+    """Give every person without a number the next free one (oldest first).
+
+    Existing people are numbered once, in the order they were registered.
+    Their `updated_at` is not touched; they are only marked for upload so the
+    cloud learns the numbers.
+    """
+    rows = connection.execute(
+        "SELECT id FROM identities WHERE person_number IS NULL ORDER BY created_at, id"
+    ).fetchall()
+    if not rows:
+        return 0
+
+    next_number = (
+        connection.execute("SELECT COALESCE(MAX(person_number), 0) FROM identities").fetchone()[0] + 1
+    )
+    for row in rows:
         connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_attendance_day ON attendance (day)"
+            "UPDATE identities SET person_number = ?, dirty = 1 WHERE id = ?",
+            (next_number, row["id"]),
+        )
+        next_number += 1
+    return len(rows)
+
+
+def initialize_database():
+    """Create or upgrade all tables. Safe to run on every start."""
+    with get_connection() as connection:
+        try:
+            connection.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.DatabaseError:
+            pass
+        _create_tables(connection)
+        _ensure_columns(connection)
+
+    device_id = get_device_id()
+
+    with get_connection() as connection:
+        moved = _migrate_legacy_embeddings(connection, device_id)
+        added = _migrate_old_attendance(connection, device_id)
+        numbered = _assign_missing_numbers(connection)
+        if numbered:
+            logger.info("Gave a person number to %s existing people", numbered)
+
+    if moved or added:
+        logger.info(
+            "Upgraded data: %s embeddings moved into the database, %s sightings created from old attendance",
+            moved,
+            added,
         )
 
 
@@ -131,9 +411,12 @@ def list_database_identities():
     with get_connection() as connection:
         rows = connection.execute(
             """
-            SELECT id, name, image_path, embedding_path, created_at
+            SELECT id, name, image_path, embedding_path, created_at, person_number,
+                   CASE WHEN extra_embeddings IS NULL THEN 1 ELSE length(extra_embeddings) / 2048 END AS photos,
+                   COALESCE(address, '') AS address, COALESCE(remarks, '') AS remarks
             FROM identities
-            ORDER BY created_at, id
+            WHERE deleted = 0
+            ORDER BY person_number, created_at, id
             """
         ).fetchall()
 

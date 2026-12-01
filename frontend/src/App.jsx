@@ -7,10 +7,30 @@ const API = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
 // Recognition runs on the CPU and takes roughly half a second per image,
 // so values below about 1000 will not make results appear any faster.
 const LIVE_INTERVAL_MS = 1500;
+const MAX_PHOTOS = 5;
+// What the person is asked to do for each of the 5 registration photos.
+const REG_POSES = [
+  "Look straight at the camera",
+  "Turn your head slightly to the LEFT",
+  "Turn your head slightly to the RIGHT",
+  "Tilt your chin up a little",
+  "Tilt your chin down a little",
+];
+const LIVE_MAX_WIDTH = 640; // pixels; larger camera frames are shrunk before upload
 
 // Today's date as YYYY-MM-DD in the browser's local time.
 function todayString() {
   return new Date().toLocaleDateString("en-CA");
+}
+
+// Friendly text for the errors the browser gives when the camera cannot start.
+function cameraErrorText(err) {
+  if (err?.name === "NotAllowedError") {
+    return "Camera permission was denied. Allow camera access in your browser and try again.";
+  }
+  if (err?.name === "NotFoundError") return "No camera was found on this computer.";
+  if (err?.name === "NotReadableError") return "The camera is being used by another application.";
+  return `Could not start the camera: ${err?.message || err}`;
 }
 
 // "2026-11-12T09:05:00" -> "09:05:00"
@@ -87,8 +107,9 @@ function App() {
   const [recognitionResult, setRecognitionResult] = useState(null);
 
   const [personName, setPersonName] = useState("");
-  const [registrationFile, setRegistrationFile] = useState(null);
-  const [registrationPreview, setRegistrationPreview] = useState("");
+  const [personAddress, setPersonAddress] = useState("");
+  const [personRemarks, setPersonRemarks] = useState("");
+  const [regPhotos, setRegPhotos] = useState([]); // [{ file, url }]
   const [history, setHistory] = useState([]);
 
   const recognizeInput = useRef(null);
@@ -106,11 +127,77 @@ function App() {
   // after the camera was stopped and started again.
   const loopRef = useRef({ running: false, id: 0, timer: null });
   const [markAttendance, setMarkAttendance] = useState(true);
-  const settingsRef = useRef({ threshold, galleryMode, markAttendance });
+  // Spoken hints ("Move closer", "Too dark"...). Remembered per browser.
+  const [voiceOn, setVoiceOn] = useState(() => {
+    try { return localStorage.getItem("voiceOn") !== "0"; } catch { return true; }
+  });
+  const lastSpoken = useRef({ text: "", at: 0 });
+  const [voices, setVoices] = useState([]);
+  const [voiceName, setVoiceName] = useState(() => {
+    try { return localStorage.getItem("voiceName") || ""; } catch { return ""; }
+  });
+  useEffect(() => {
+    if (!("speechSynthesis" in window)) return undefined;
+    const load = () => setVoices(window.speechSynthesis.getVoices().filter((v) => /^en/i.test(v.lang)));
+    load();
+    window.speechSynthesis.addEventListener("voiceschanged", load);
+    return () => window.speechSynthesis.removeEventListener("voiceschanged", load);
+  }, []);
+  // Brightest-sounding voices first. Used when no voice has been picked.
+  const VOICE_PREFERENCE = ["Aria", "Jenny", "Zira", "Samantha", "Google US English", "Female"];
+  // "Automatic": a bright voice that is stored on this computer (starts at once,
+  // works offline) comes first; online voices only if no local one matches.
+  function autoVoice() {
+    for (const word of VOICE_PREFERENCE) {
+      const local = voices.find((v) => v.localService && v.name.includes(word));
+      if (local) return local;
+    }
+    for (const word of VOICE_PREFERENCE) {
+      const found = voices.find((v) => v.name.includes(word));
+      if (found) return found;
+    }
+    return voices.find((v) => v.localService) || voices[0] || null;
+  }
+  function pickVoice() {
+    if (voiceName) {
+      const chosen = voices.find((v) => v.name === voiceName);
+      if (chosen) return chosen;
+    }
+    return autoVoice();
+  }
+  const [voiceRate, setVoiceRate] = useState(() => {
+    try { return Number(localStorage.getItem("voiceRate")) || 1.15; } catch { return 1.15; }
+  });
+  const lastGreeted = useRef({}); // person id -> time they were last greeted aloud
+  // Spoken only (never shown). Before 12:00: "Anna, good morning".
+  // Later in the day: "Anna, authorized". Then the remarks typed at
+  // registration are read out. Change the hour or the words here.
+  function spokenGreeting(name, remarks) {
+    const hour = new Date().getHours(); // this computer's local time
+    const first = hour < 12 ? `${name}, good morning.` : `${name}, authorized.`;
+    return remarks ? `${first} ${remarks}` : first;
+  }
+  function speak(text) {
+    if (!voiceOn || !text || !("speechSynthesis" in window)) return;
+    const now = Date.now();
+    if (text === lastSpoken.current.text && now - lastSpoken.current.at < 6000) return;
+    lastSpoken.current = { text, at: now };
+    if (window.speechSynthesis.speaking) window.speechSynthesis.cancel(); // only if still talking
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = "en-US"; // change for another language, e.g. "si-LK"
+    const voice = pickVoice();
+    if (voice) utterance.voice = voice;
+    utterance.pitch = 1.3;  // higher = more cheerful (0 to 2)
+    utterance.rate = voiceRate; // speed, chosen on the Live camera page
+    utterance.volume = 1;
+    window.speechSynthesis.speak(utterance);
+  }
+  const livenessRequired = Boolean(health?.liveness_required);
+  const settingsRef = useRef({ threshold, galleryMode, markAttendance, livenessRequired });
 
   useEffect(() => {
-    settingsRef.current = { threshold, galleryMode, markAttendance };
-  }, [threshold, galleryMode, markAttendance]);
+    settingsRef.current = { threshold, galleryMode, markAttendance, livenessRequired };
+  }, [threshold, galleryMode, markAttendance, livenessRequired]);
 
   const stopCamera = useCallback(() => {
     loopRef.current.running = false;
@@ -141,28 +228,34 @@ function App() {
 
       if (video && video.videoWidth > 0) {
         try {
+          // Larger camera pictures are shrunk before sending: the backend works
+          // at a small size anyway, so a smaller upload is faster and costs nothing.
+          const shrink = Math.min(1, LIVE_MAX_WIDTH / video.videoWidth);
           const canvas = document.createElement("canvas");
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
+          canvas.width = Math.round(video.videoWidth * shrink);
+          canvas.height = Math.round(video.videoHeight * shrink);
           canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
 
           const blob = await new Promise((resolve) =>
-            canvas.toBlob(resolve, "image/jpeg", 0.85)
+            canvas.toBlob(resolve, "image/jpeg", 0.8)
           );
 
           if (!alive()) break;
           if (!blob) throw new Error("Could not capture a frame from the camera.");
 
-          const { threshold: t, galleryMode: m, markAttendance: mark } = settingsRef.current;
+          const { threshold: t, galleryMode: m, markAttendance: mark, livenessRequired: needLive } =
+            settingsRef.current;
           const form = new FormData();
           form.append("file", blob, "frame.jpg");
 
           // Attendance is only ever marked for registered people, so it is
-          // skipped when the dataset-only gallery is selected.
+          // skipped when the dataset-only gallery is selected. With anti-spoofing
+          // on, the backend also judges every frame: photos and phone screens
+          // are not recognised as a live person and never mark attendance.
           const markFlag = mark && m !== "lfw";
 
           const data = await request(
-            `/compare-galleries?threshold=${encodeURIComponent(t)}&mode=${encodeURIComponent(m)}&mark_attendance=${markFlag}`,
+            `/compare-galleries?threshold=${encodeURIComponent(t)}&mode=${encodeURIComponent(m)}&mark_attendance=${markFlag}&check_liveness=${needLive}&quality_check=true`,
             { method: "POST", body: form }
           );
 
@@ -236,17 +329,222 @@ function App() {
 
   useEffect(() => stopCamera, [stopCamera]);
 
+  // ---- Register a person with the webcam ----------------------------------
+  const [registerSource, setRegisterSource] = useState("upload"); // "upload" | "webcam"
+  const [regCamOn, setRegCamOn] = useState(false);
+  const [regCamBusy, setRegCamBusy] = useState(false);
+  const [regCountdown, setRegCountdown] = useState(0);
+  const regVideoRef = useRef(null);
+  const regStreamRef = useRef(null);
+  const regRunRef = useRef(0); // changes whenever a guided capture is cancelled
+  const [regPose, setRegPose] = useState(-1); // index into REG_POSES while capturing
+
+  const stopRegisterCamera = useCallback(() => {
+    regRunRef.current += 1; // cancels a capture in progress
+
+    if (regStreamRef.current) {
+      regStreamRef.current.getTracks().forEach((track) => track.stop());
+      regStreamRef.current = null;
+    }
+
+    if (regVideoRef.current) {
+      regVideoRef.current.srcObject = null;
+    }
+
+    setRegCamOn(false);
+    setRegCountdown(0);
+    setRegPose(-1);
+  }, []);
+
+  async function startRegisterCamera() {
+    setError("");
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError(
+        "This browser cannot use the camera. Use a recent Chrome, Edge or Firefox on localhost or HTTPS."
+      );
+      return;
+    }
+
+    setRegCamBusy(true);
+
+    try {
+      // A larger frame than the live page uses: registration photos are
+      // stored, so more detail helps later matches.
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+        audio: false,
+      });
+
+      const video = regVideoRef.current;
+      if (!video) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      regStreamRef.current = stream;
+      video.srcObject = stream;
+      await video.play();
+      setRegCamOn(true);
+    } catch (err) {
+      stopRegisterCamera();
+      setError(cameraErrorText(err));
+    } finally {
+      setRegCamBusy(false);
+    }
+  }
+
+  // Take one picture from the running camera. Resolves to a File (or null).
+  function grabRegisterFrame() {
+    const video = regVideoRef.current;
+
+    if (!video || !video.videoWidth) return Promise.resolve(null);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    return new Promise((resolve) =>
+      canvas.toBlob(
+        (blob) =>
+          resolve(blob ? new File([blob], `webcam-${Date.now()}.jpg`, { type: "image/jpeg" }) : null),
+        "image/jpeg",
+        0.92
+      )
+    );
+  }
+
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function clearRegistrationPhotos() {
+    setRegPhotos((previous) => {
+      previous.forEach((photo) => URL.revokeObjectURL(photo.url));
+      return [];
+    });
+    if (registerInput.current) registerInput.current.value = "";
+  }
+
+  function removeRegisterPhoto(index) {
+    setRegPhotos((previous) => {
+      URL.revokeObjectURL(previous[index]?.url);
+      return previous.filter((_, i) => i !== index);
+    });
+  }
+
+  function addRegisterPhotos(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    if (files.some((file) => !file.type.startsWith("image/"))) {
+      setError("Please choose image files only.");
+      return;
+    }
+
+    if (files.some((file) => file.size > 10 * 1024 * 1024)) {
+      setError("Each image must be smaller than 10 MB.");
+      return;
+    }
+
+    setError("");
+    setNotice("");
+
+    setRegPhotos((previous) => {
+      const room = Math.max(0, MAX_PHOTOS - previous.length);
+      const added = files.slice(0, room).map((file) => ({ file, url: URL.createObjectURL(file) }));
+      return [...previous, ...added];
+    });
+
+    if (registerInput.current) registerInput.current.value = "";
+  }
+
+  // Guided capture: five photos, one pose each, with a 3-second countdown
+  // before every picture. The camera turns off when all five are taken.
+  async function startGuidedCapture() {
+    if (regCountdown > 0 || regPose >= 0) return;
+
+    setError("");
+    clearRegistrationPhotos();
+    const run = ++regRunRef.current;
+    const alive = () => regRunRef.current === run;
+    const taken = [];
+
+    for (let pose = 0; pose < REG_POSES.length; pose += 1) {
+      setRegPose(pose);
+
+      for (let left = pose === 0 ? 4 : 3; left > 0; left -= 1) {
+        setRegCountdown(left);
+        await pause(1000);
+        if (!alive()) return;
+      }
+
+      setRegCountdown(0);
+      const file = await grabRegisterFrame();
+      if (!alive()) return;
+
+      if (!file) {
+        setError("Could not take a photo from the camera. Check the camera and try again.");
+        stopRegisterCamera();
+        return;
+      }
+
+      taken.push({ file, url: URL.createObjectURL(file) });
+      setRegPhotos([...taken]);
+      await pause(400);
+      if (!alive()) return;
+    }
+
+    setRegPose(-1);
+    stopRegisterCamera();
+  }
+
+  function retakeRegisterPhotos() {
+    clearRegistrationPhotos();
+    startRegisterCamera();
+  }
+
+  function switchRegisterSource(next) {
+    stopRegisterCamera();
+    setError("");
+    setRegisterSource(next);
+  }
+
+  // Turn the camera off when leaving the Register page or closing the app.
+  useEffect(() => {
+    if (page !== "register") stopRegisterCamera();
+  }, [page, stopRegisterCamera]);
+
+  useEffect(() => stopRegisterCamera, [stopRegisterCamera]);
+
   // ---- Attendance --------------------------------------------------------
   const [attendanceDay, setAttendanceDay] = useState(todayString);
   const [attendance, setAttendance] = useState(null);
   const [attendanceLoading, setAttendanceLoading] = useState(false);
+  // "local" = this computer's own record; "cloud" = merged from all computers, as the cloud has it
+  const [attendanceSource, setAttendanceSource] = useState("local");
+  const [cloudAttendanceNote, setCloudAttendanceNote] = useState("");
 
-  const loadAttendance = useCallback(async (day) => {
+  const loadAttendance = useCallback(async (day, source = "local") => {
     setAttendanceLoading(true);
 
     try {
-      const data = await request(`/attendance?day=${encodeURIComponent(day)}`);
-      setAttendance(data);
+      if (source === "cloud") {
+        const data = await request(`/sync/cloud-attendance?day=${encodeURIComponent(day)}`);
+        if (data.available === false) {
+          setAttendance(null);
+          setCloudAttendanceNote(
+            data.reason === "update_cloud" ? "The cloud service needs the latest update to show attendance."
+            : data.reason === "offline" ? "The cloud cannot be reached right now (is Docker running?). Showing nothing."
+            : data.reason === "not_configured" ? "This computer is not connected to a cloud."
+            : data.message || "The cloud attendance is not available.");
+        } else {
+          setCloudAttendanceNote("");
+          setAttendance(data);
+        }
+      } else {
+        setCloudAttendanceNote("");
+        setAttendance(await request(`/attendance?day=${encodeURIComponent(day)}`));
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -257,13 +555,13 @@ function App() {
   useEffect(() => {
     if (page !== "attendance" || !attendanceDay) return undefined;
 
-    loadAttendance(attendanceDay);
+    loadAttendance(attendanceDay, attendanceSource);
 
     // Keep today's list fresh while the page is open.
     if (attendanceDay !== todayString()) return undefined;
-    const timer = setInterval(() => loadAttendance(attendanceDay), 10000);
+    const timer = setInterval(() => loadAttendance(attendanceDay, attendanceSource), attendanceSource === "cloud" ? 30000 : 10000);
     return () => clearInterval(timer);
-  }, [page, attendanceDay, loadAttendance]);
+  }, [page, attendanceDay, attendanceSource, loadAttendance]);
 
   const checkBackend = useCallback(async () => {
     setBackend("checking");
@@ -329,9 +627,7 @@ function App() {
     }
 
     else {
-      if (registrationPreview) URL.revokeObjectURL(registrationPreview);
-      setRegistrationFile(file);
-      setRegistrationPreview(preview);
+      URL.revokeObjectURL(preview); // registration photos go through addRegisterPhotos
     }
   }
   
@@ -402,8 +698,8 @@ function App() {
     event.preventDefault();
 
     const name = personName.trim();
-    if (!name || !registrationFile) {
-      setError("Enter a person's name and choose an image.");
+    if (!name || regPhotos.length === 0) {
+      setError("Enter a person's name and add at least one photo.");
       return;
     }
 
@@ -413,21 +709,18 @@ function App() {
 
     try {
       const form = new FormData();
-      form.append("file", registrationFile);
+      regPhotos.forEach((photo) => form.append("files", photo.file));
 
       const data = await request(
-        `/register?name=${encodeURIComponent(name)}`,
+        `/register?name=${encodeURIComponent(name)}&address=${encodeURIComponent(personAddress.trim())}&remarks=${encodeURIComponent(personRemarks.trim())}`,
         { method: "POST", body: form }
       );
 
       setNotice(data.message || `${name} was registered successfully.`);
       setPersonName("");
-      setRegistrationFile(null);
-
-      if (registrationPreview) URL.revokeObjectURL(registrationPreview);
-      setRegistrationPreview("");
-
-      if (registerInput.current) registerInput.current.value = "";
+      setPersonAddress("");
+      setPersonRemarks("");
+      clearRegistrationPhotos();
 
       await loadPeople();
     } catch (err) {
@@ -436,6 +729,58 @@ function App() {
       setBusy(false);
     }
   }
+
+  // ---- Edit a person's address / remarks ------------------------------------
+  const [editingId, setEditingId] = useState("");
+  const [editAddress, setEditAddress] = useState("");
+  const [editRemarks, setEditRemarks] = useState("");
+
+  function startEdit(person) {
+    setEditingId(person.id || person.person_id);
+    setEditAddress(person.address || "");
+    setEditRemarks(person.remarks || "");
+  }
+
+  async function saveEdit() {
+    setError("");
+    setNotice("");
+
+    try {
+      const data = await request(
+        `/registered/${encodeURIComponent(editingId)}?address=${encodeURIComponent(editAddress.trim())}&remarks=${encodeURIComponent(editRemarks.trim())}`,
+        { method: "PATCH" }
+      );
+      setNotice(data.message || "Details saved.");
+      setEditingId("");
+      await loadPeople();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  // ---- Spoof-attempt log ----------------------------------------------------
+  const [spoofLog, setSpoofLog] = useState(null);
+
+  useEffect(() => {
+    if (page !== "security") return undefined;
+    let cancelled = false;
+
+    async function load() {
+      try {
+        const data = await request("/spoof-attempts?limit=200");
+        if (!cancelled) setSpoofLog(data);
+      } catch (err) {
+        if (!cancelled) setError(err.message);
+      }
+    }
+
+    load();
+    const timer = setInterval(load, 10000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [page]);
 
   async function deletePerson(person) {
     const id = person.id || person.person_id;
@@ -467,8 +812,9 @@ function App() {
     { id: "dashboard", icon: "▦", label: "Overview" },
     { id: "recognize", icon: "◎", label: "Face recognition" },
     { id: "live", icon: "◉", label: "Live camera" },
-    { id: "attendance", icon: "▤", label: "Webcam Activity" },
+    { id: "attendance", icon: "▤", label: "Attendance" },
     { id: "register", icon: "＋", label: "Register a person" },
+    { id: "security", icon: "⚠", label: "Spoof attempts" },
     { id: "people", icon: "♙", label: "Registered people" },
     { id: "history", icon: "◷", label: "Recent activity" },
   ];
@@ -478,8 +824,127 @@ function App() {
   const resultIsUnknown = resultStatus === "unknown";
   const resultHasNoFace = resultStatus === "no_face";
 
+  // ---- Cloud sync status ----------------------------------------------------
+  const [syncStatus, setSyncStatus] = useState(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [cloudStats, setCloudStats] = useState(null);
+  const [editingPlace, setEditingPlace] = useState(false);
+  const [editBranch, setEditBranch] = useState("");
+  const [editPlace, setEditPlace] = useState("");
+
+  function startEditPlace() {
+    setEditBranch(syncStatus?.branch || "");
+    setEditPlace(syncStatus?.computer_address || "");
+    setEditingPlace(true);
+  }
+
+  async function savePlace() {
+    setError("");
+    try {
+      await request(
+        `/computer?branch=${encodeURIComponent(editBranch.trim())}&address=${encodeURIComponent(editPlace.trim())}`,
+        { method: "PATCH" }
+      );
+      setNotice("Branch and address saved.");
+      setEditingPlace(false);
+      setSyncStatus(await request("/sync/status"));
+      loadCloudStats();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function loadCloudStats() {
+    try {
+      setCloudStats(await request("/sync/cloud-stats"));
+    } catch {
+      setCloudStats(null);
+    }
+  }
+
+  // Refresh the cloud numbers when the Overview is opened and every minute.
+  useEffect(() => {
+    if (backend !== "online" || page !== "dashboard" || !syncStatus?.configured) return undefined;
+    loadCloudStats();
+    const timer = setInterval(loadCloudStats, 60000);
+    return () => clearInterval(timer);
+  }, [backend, page, syncStatus?.configured]);
+
+  useEffect(() => {
+    if (backend !== "online") return undefined;
+    let cancelled = false;
+
+    async function poll() {
+      try {
+        const data = await request("/sync/status");
+        if (!cancelled) setSyncStatus(data);
+      } catch {
+        /* the API status indicator already shows problems */
+      }
+    }
+
+    poll();
+    const timer = setInterval(poll, 10000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [backend]);
+
+  async function syncNow() {
+    setSyncBusy(true);
+    try {
+      setSyncStatus(await request("/sync/now", { method: "POST" }));
+      loadCloudStats();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  const waiting = (syncStatus?.pending_sightings ?? 0) + (syncStatus?.pending_people ?? 0);
+  const syncText = !syncStatus
+    ? "—"
+    : !syncStatus.configured
+      ? "Not set up (local only)"
+      : syncStatus.online === false
+        ? "Offline"
+        : syncStatus.last_error
+          ? "Problem"
+          : syncStatus.last_success
+            ? "Online"
+            : "Connecting…";
+  const syncClass = !syncStatus?.configured
+    ? "checking"
+    : syncStatus.online === false || syncStatus.last_error
+      ? "offline"
+      : "online";
+
   const liveStatus = liveResult?.status;
-  const liveKnown = liveStatus === "recognized";
+  const liveSpoof = liveResult?.liveness?.status === "spoof";
+  // A photo or phone screen is never shown as a recognised person.
+  const liveKnown = liveStatus === "recognized" && !liveSpoof;
+  const livePoor = liveStatus === "poor_quality";
+  const liveGreeting = liveKnown ? liveResult.remarks || `Welcome, ${liveResult.identity}` : "";
+
+  // Say the hint out loud when the live result changes.
+  useEffect(() => {
+    if (!liveOn || !liveResult) return;
+    if (livePoor) speak(liveResult.message);
+    else if (liveStatus === "no_face") speak("No face in view. Move into the camera view.");
+    else if (liveSpoof) speak("Fake face detected.");
+    else if (liveKnown) {
+      // Greet each person once every 2 minutes, not on every camera frame.
+      const key = liveResult.registered_id || liveResult.identity;
+      const now = Date.now();
+      if (now - (lastGreeted.current[key] || 0) > 120000) {
+        lastGreeted.current[key] = now;
+        speak(spokenGreeting(liveResult.identity, (liveResult.remarks || "").trim()));
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveResult]);
   const liveBox =
     liveOn && liveFrame && Array.isArray(liveResult?.bbox) && liveResult.bbox.length === 4
       ? {
@@ -502,7 +967,7 @@ function App() {
         <div className="brand">
           <div className="brand-mark">F</div>
           <div>
-            <div className="brand-name">Face<span>Detect</span></div>
+            <div className="brand-name">Facial<span>IQ</span></div>
             <div className="brand-subtitle">ARCFACE RECOGNITION</div>
           </div>
         </div>
@@ -550,6 +1015,16 @@ function App() {
             <button className="icon-button" title="Refresh backend status" onClick={checkBackend}>
               ↻
             </button>
+            {syncStatus?.configured && (
+              <span
+                className="sync-chip"
+                title={syncStatus.last_error || (syncStatus.last_success ? `Last sync ${new Date(syncStatus.last_success).toLocaleTimeString()}` : "")}
+              >
+                <span className={`status-dot ${syncClass}`} />
+                Cloud {syncText.toLowerCase()}
+                {waiting > 0 && ` · ${waiting} waiting`}
+              </span>
+            )}
           </div>
         </header>
 
@@ -629,6 +1104,45 @@ function App() {
                   <div className="system-row"><span>Recognition model</span><strong>{health?.model || "buffalo_l"}</strong></div>
                   <div className="system-row"><span>Execution provider</span><strong>{health?.provider || "CPU"}</strong></div>
                   <div className="system-row"><span>Dataset gallery</span><strong>{health?.gallery_size ?? "—"}</strong></div>
+                  <div className="system-row"><span>Registered people (this site)</span><strong>{health?.registered_count ?? "—"}</strong></div>
+                  <div className="system-row"><span>Search index</span><strong>{health?.vector_index || "—"}</strong></div>
+                  <div className="system-row"><span>Site</span><strong>{health?.site_id || "—"}</strong></div>
+                  <div className="system-row"><span>Cloud sync</span><strong>{syncText}</strong></div>
+                  {syncStatus?.configured && (
+                    <>
+                      {editingPlace ? (
+                        <div className="place-edit">
+                          <label htmlFor="place-branch">This computer's branch</label>
+                          <input id="place-branch" className="text-input" value={editBranch} onChange={(e) => setEditBranch(e.target.value)} maxLength={200} placeholder="e.g. Kandy Branch" />
+                          <label htmlFor="place-address">Address of this computer</label>
+                          <input id="place-address" className="text-input" value={editPlace} onChange={(e) => setEditPlace(e.target.value)} maxLength={300} placeholder="e.g. 5 Temple St, Kandy" />
+                          <div className="place-buttons">
+                            <button type="button" className="primary-button" onClick={savePlace}>Save</button>
+                            <button type="button" className="secondary-button" onClick={() => setEditingPlace(false)}>Cancel</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="system-row"><span>This computer's branch</span><strong>{syncStatus.branch || "Not set"}</strong></div>
+                          <div className="system-row"><span>Address of this computer</span><strong>{syncStatus.computer_address || "Not set"}</strong></div>
+                          <button type="button" className="secondary-button full-button" onClick={startEditPlace}>✎ Edit branch and address</button>
+                        </>
+                      )}
+                      <div className="system-row"><span>Waiting to upload</span><strong>{waiting === 0 ? "Nothing" : `${syncStatus.pending_sightings} sightings · ${syncStatus.pending_people} people`}</strong></div>
+                      <div className="system-row"><span>People in the cloud</span><strong>{!cloudStats ? "—" : !cloudStats.available ? (cloudStats.reason === "update_cloud" ? "Update the cloud service to see this" : cloudStats.reason === "offline" ? "Cloud not reachable" : "Not available") : `${cloudStats.cloud_people}${cloudStats.people_match ? " ✓ same as this computer" : ` (this computer: ${cloudStats.local_people})`}`}</strong></div>
+                      {cloudStats?.available && cloudStats.cloud_people_seen_today != null && <div className="system-row"><span>People seen today (all computers)</span><strong>{cloudStats.cloud_people_seen_today}</strong></div>}
+                      {cloudStats?.available && cloudStats.cloud_people_seen_total != null && <div className="system-row"><span>People with attendance (all days)</span><strong>{cloudStats.cloud_people_seen_total}</strong></div>}
+                      {cloudStats?.available && <div className="system-row"><span>Computers connected to the cloud</span><strong>{cloudStats.cloud_devices ?? "—"}</strong></div>}
+                      {cloudStats?.available && (cloudStats.cloud_computers || []).map((c) => (
+                        <div className="system-row sub-row" key={c.name}><span>{c.name}{c.this_one ? " (this computer)" : ""}</span><strong>{`${c.branch || "Branch not set"}${c.address ? ` · ${c.address}` : ""} · ${c.online ? "● active now" : c.last_seen ? `last seen ${new Date(c.last_seen).toLocaleString()}` : "never connected"}`}</strong></div>
+                      ))}
+                      <div className="system-row"><span>Last successful sync</span><strong>{syncStatus.last_success ? new Date(syncStatus.last_success).toLocaleString() : "Never"}</strong></div>
+                      {syncStatus.last_error && <div className="system-row"><span>Last problem</span><strong>{syncStatus.last_error}</strong></div>}
+                      {syncStatus.clock_warning && <div className="system-row"><span>Clock</span><strong>This computer's clock is off by {Math.round(syncStatus.clock_skew_seconds / 60)} min. Fix it so times are right.</strong></div>}
+                      {syncStatus.conflicts > 0 && <div className="system-row"><span>Conflicts</span><strong>{syncStatus.conflicts} people need a look</strong></div>}
+                      <button className="secondary-button full-button" onClick={syncNow} disabled={syncBusy}>{syncBusy ? "Syncing…" : "⇅ Sync now"}</button>
+                    </>
+                  )}
                   <button className="secondary-button full-button" onClick={checkBackend}>↻ Refresh status</button>
                 </div>
               </section>
@@ -768,11 +1282,19 @@ function App() {
                         <span>Press Start camera and allow access when your browser asks.</span>
                       </div>
                     )}
+                    {liveOn && (livePoor || liveStatus === "no_face") && (
+                      <div className="quality-hint" role="status">
+                        <span className="quality-icon">
+                          {{ too_small: "↔", turned: "↻", too_dark: "☾", too_bright: "☀", too_blurry: "≋", low_confidence: "◌" }[liveResult.quality?.reason] || "◌"}
+                        </span>
+                        <strong>{livePoor ? liveResult.message : "No face in view. Move into the camera view."}</strong>
+                      </div>
+                    )}
                     {liveBox && (
-                      <div className={`live-box ${liveKnown ? "known" : "unknown"}`} style={liveBox}>
+                      <div className={`live-box ${liveSpoof ? "spoof" : liveKnown ? "known" : "unknown"}`} style={liveBox}>
                         <span className="live-label">
-                          {liveKnown ? liveResult.identity : "Unknown"}
-                          {typeof liveResult.similarity === "number" && ` · ${liveResult.similarity.toFixed(2)}`}
+                          {liveSpoof ? "⚠ Fake face" : livePoor ? "" : liveKnown ? `${liveResult.person_number ? `#${liveResult.person_number} ` : ""}${liveResult.identity}` : "Unknown"}
+                          {typeof liveResult.similarity === "number" && !liveSpoof && ` · ${liveResult.similarity.toFixed(2)}`}
                         </span>
                       </div>
                     )}
@@ -792,12 +1314,69 @@ function App() {
                   <label className="check-row">
                     <input
                       type="checkbox"
+                      checked={voiceOn}
+                      onChange={(e) => {
+                        setVoiceOn(e.target.checked);
+                        try { localStorage.setItem("voiceOn", e.target.checked ? "1" : "0"); } catch { /* ignore */ }
+                        if (!e.target.checked && "speechSynthesis" in window) window.speechSynthesis.cancel();
+                      }}
+                    />
+                    <span>
+                      <strong>Voice hints</strong>
+                      <small>Speaks what to fix (move closer, too dark...) and greets recognised people.</small>
+                    </span>
+                  </label>
+
+                  {voiceOn && voices.length > 0 && (
+                    <div className="voice-pick">
+                      <label htmlFor="voice-select">Voice</label>
+                      <select
+                        id="voice-select"
+                        value={voiceName}
+                        onChange={(e) => {
+                          setVoiceName(e.target.value);
+                          try { localStorage.setItem("voiceName", e.target.value); } catch { /* ignore */ }
+                          lastSpoken.current = { text: "", at: 0 };
+                          window.speechSynthesis.cancel();
+                          const t = new SpeechSynthesisUtterance("Anna, authorized");
+                          const v = e.target.value ? voices.find((x) => x.name === e.target.value) : autoVoice();
+                          if (v) t.voice = v;
+                          t.pitch = 1.3; t.rate = voiceRate;
+                          window.speechSynthesis.speak(t);
+                        }}
+                      >
+                        <option value="">Automatic ({autoVoice()?.name || "default"})</option>
+                        {voices.map((v) => (
+                          <option key={v.name} value={v.name}>{v.name}{v.localService ? "" : " (online)"}</option>
+                        ))}
+                      </select>
+                      <label htmlFor="voice-rate">Speed</label>
+                      <select
+                        id="voice-rate"
+                        value={String(voiceRate)}
+                        onChange={(e) => {
+                          const r = Number(e.target.value);
+                          setVoiceRate(r);
+                          try { localStorage.setItem("voiceRate", String(r)); } catch { /* ignore */ }
+                        }}
+                      >
+                        <option value="1">Normal</option>
+                        <option value="1.15">Fast</option>
+                        <option value="1.3">Faster</option>
+                        <option value="1.5">Fastest</option>
+                      </select>
+                    </div>
+                  )}
+
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
                       checked={markAttendance}
                       onChange={(e) => setMarkAttendance(e.target.checked)}
                     />
                     <span>
                       <strong>Mark attendance</strong>
-                      <small>Registered people recognised with similarity 0.50 or higher are marked present for today. Not used in dataset-only mode.</small>
+                      <small>Registered people recognised with similarity 0.50 or higher are marked present for today. Not used in dataset-only mode.{livenessRequired && " Anti-spoofing is ON: photos on a phone, tablet or paper are detected and do not count."}</small>
                     </span>
                   </label>
 
@@ -836,20 +1415,27 @@ function App() {
                     </div>
                   ) : (
                     <div className="result-content">
-                      <div className={`result-banner ${liveKnown ? "known" : liveStatus === "unknown" ? "unknown" : "neutral"}`}>
-                        <span className="result-symbol">{liveKnown ? "✓" : liveStatus === "unknown" ? "?" : "!"}</span>
+                      <div className={`result-banner ${liveSpoof ? "spoof" : liveKnown ? "known" : liveStatus === "unknown" ? "unknown" : "neutral"}`}>
+                        <span className="result-symbol">{liveSpoof ? "⚠" : liveKnown ? "✓" : liveStatus === "unknown" ? "?" : "!"}</span>
                         <div>
-                          <strong>{liveKnown ? "Face recognized" : liveStatus === "unknown" ? "Unknown identity" : liveStatus === "no_face" ? "No face in view" : "Checking…"}</strong>
-                          <span>{liveStatus === "no_face" ? "Move into the camera view." : liveKnown ? "A matching identity was found." : "No accepted identity."}</span>
+                          <strong>{liveSpoof ? "Fake face detected" : liveKnown ? "Face recognized" : liveStatus === "unknown" ? "Unknown identity" : liveStatus === "no_face" ? "No face in view" : livePoor ? "Adjust the camera view" : "Checking…"}</strong>
+                          <span>{liveSpoof ? "This looks like a photo or a screen, not a live person. It is not counted." : liveStatus === "no_face" ? "Move into the camera view." : livePoor ? liveResult.message : liveKnown ? liveGreeting : liveResult.reason === "ambiguous" ? liveResult.message : "No accepted identity."}</span>
                         </div>
                       </div>
-                      <div className="result-identity"><span>IDENTITY</span><strong>{liveResult.identity || "Not identified"}</strong></div>
+                      <div className="result-identity"><span>IDENTITY</span><strong>{liveSpoof ? "Not accepted" : liveResult.identity ? `${liveResult.person_number ? `#${liveResult.person_number} · ` : ""}${liveResult.identity}` : "Not identified"}</strong></div>
+                      {liveKnown && <div className="greeting-card">{liveGreeting}</div>}
                       {markAttendance && liveResult.attendance && liveResult.attendance.status !== "not_applicable" && (
                         <div className={`attendance-note ${liveResult.attendance.status}`}>
                           {liveResult.attendance.status === "checked_in" &&
                             `✓ Attendance marked · first seen ${timeOf(liveResult.attendance.first_seen)}`}
                           {liveResult.attendance.status === "updated" &&
-                            `✓ Present today · first ${timeOf(liveResult.attendance.first_seen)} · last ${timeOf(liveResult.attendance.last_seen)}`}
+                            `✓ Present today · first ${timeOf(liveResult.attendance.first_seen)} · last ${timeOf(liveResult.attendance.last_seen)} · ${liveResult.attendance.duration || "0m"} on site`}
+                          {liveResult.attendance.status === "spoof_suspected" &&
+                            "⚠ Not marked: this looks like a photo or screen, not a live face."}
+                          {liveResult.attendance.status === "verifying" &&
+                            "Checking that you are live… keep looking at the camera."}
+                          {liveResult.attendance.status === "antispoof_unavailable" &&
+                            (liveResult.attendance.message || "Anti-spoofing models are not available. Check the backend window.")}
                           {liveResult.attendance.status === "low_confidence" &&
                             `Attendance not marked: similarity is below ${Number(liveResult.attendance.min_similarity).toFixed(2)}`}
                           {liveResult.attendance.status === "error" &&
@@ -889,7 +1475,7 @@ function App() {
               <section className="page-heading">
                 <div>
                   <div className="eyebrow">DAILY RECORD</div>
-                  <h1>Webcam Activity</h1>
+                  <h1>Attendance</h1>
                   <p>First and last time each registered person was seen on the Live camera page.</p>
                 </div>
               </section>
@@ -916,6 +1502,15 @@ function App() {
                 <div className="panel-heading">
                   <div><h2>Day</h2><p>Pick a date to see who was present and absent.</p></div>
                 </div>
+                {syncStatus?.configured && (
+                  <div className="source-toggle" role="group" aria-label="Attendance source">
+                    <button type="button" className={attendanceSource === "local" ? "primary-button" : "secondary-button"} onClick={() => setAttendanceSource("local")}>This computer</button>
+                    <button type="button" className={attendanceSource === "cloud" ? "primary-button" : "secondary-button"} onClick={() => setAttendanceSource("cloud")}>Whole cloud (all computers)</button>
+                  </div>
+                )}
+                {attendanceSource === "cloud" && (
+                  <p className="source-note">{cloudAttendanceNote || "Merged from every computer connected to the cloud, as the cloud holds it. Records still waiting to upload from a computer are not included yet."}</p>
+                )}
                 <div className="attendance-toolbar">
                   <input
                     type="date"
@@ -926,22 +1521,26 @@ function App() {
                     aria-label="Attendance date"
                   />
                   <button type="button" className="secondary-button" onClick={() => setAttendanceDay(todayString())}>Today</button>
-                  <button type="button" className="secondary-button" onClick={() => loadAttendance(attendanceDay)} disabled={attendanceLoading}>
+                  <button type="button" className="secondary-button" onClick={() => loadAttendance(attendanceDay, attendanceSource)} disabled={attendanceLoading}>
                     {attendanceLoading ? "Refreshing…" : "↻ Refresh"}
                   </button>
-                  <a
-                    className="primary-button link-button"
-                    href={`${API}/attendance/export?start=${encodeURIComponent(attendanceDay)}&end=${encodeURIComponent(attendanceDay)}`}
-                  >
-                    ↓ CSV for this day
-                  </a>
-                  <a className="secondary-button link-button" href={`${API}/attendance/export`}>↓ CSV for all days</a>
+                  {attendanceSource === "local" && (
+                    <>
+                      <a
+                        className="primary-button link-button"
+                        href={`${API}/attendance/export?start=${encodeURIComponent(attendanceDay)}&end=${encodeURIComponent(attendanceDay)}`}
+                      >
+                        ↓ CSV for this day
+                      </a>
+                      <a className="secondary-button link-button" href={`${API}/attendance/export`}>↓ CSV for all days</a>
+                    </>
+                  )}
                 </div>
               </section>
 
               <section className="panel people-panel stack">
                 <div className="panel-heading">
-                  <div><h2>Present</h2><p>{attendance ? `${attendance.present.length} ${attendance.present.length === 1 ? "person" : "people"} on ${attendance.day}` : "Loading…"}</p></div>
+                  <div><h2>Present</h2><p>{attendance ? `${attendance.present.length} ${attendance.present.length === 1 ? "person" : "people"} on ${attendance.day}${attendanceSource === "cloud" ? " · from all computers" : ""}` : cloudAttendanceNote ? "Not available" : "Loading…"}</p></div>
                 </div>
                 {!attendance || attendance.present.length === 0 ? (
                   <div className="empty-state compact-empty">
@@ -950,13 +1549,17 @@ function App() {
                     <span>Start the Live camera with “Mark attendance” on, and registered people are recorded here.</span>
                   </div>
                 ) : (
-                  <div className="table-wrap"><table><thead><tr><th>Person</th><th>First seen</th><th>Last seen</th><th>Visits</th></tr></thead><tbody>
+                  <div className="table-wrap"><table><thead><tr><th>Registry ID</th><th>Person</th><th>Address</th><th>First seen</th><th>Last seen</th><th>Hours</th><th>Visits</th>{attendanceSource === "cloud" && <th>Seen at</th>}</tr></thead><tbody>
                     {attendance.present.map((row) => (
                       <tr key={row.person_id}>
+                        <td><strong>{row.number ?? "—"}</strong></td>
                         <td><div className="person-cell"><span className="person-avatar">{(row.name || "?").charAt(0).toUpperCase()}</span><strong>{row.name}</strong></div></td>
+                        <td>{row.address || "—"}</td>
                         <td>{timeOf(row.first_seen)}</td>
                         <td>{timeOf(row.last_seen)}</td>
+                        <td title={`${row.hours ?? 0} hours`}><strong>{row.duration || "0m"}</strong></td>
                         <td>{row.visits}</td>
+                        {attendanceSource === "cloud" && <td title={(row.places || []).map((p) => `${p.branch || "No branch"} · ${p.computer}${p.address ? ` · ${p.address}` : ""}`).join("\n")}>{(row.places || []).length ? (row.places || []).map((p) => `${p.branch || "No branch"} · ${p.computer}`).join(", ") : "—"}</td>}
                       </tr>
                     ))}
                   </tbody></table></div>
@@ -972,10 +1575,12 @@ function App() {
                     <strong>{attendance ? "Nobody is absent" : "Loading…"}</strong>
                   </div>
                 ) : (
-                  <div className="table-wrap"><table><thead><tr><th>Person</th><th>Status</th></tr></thead><tbody>
+                  <div className="table-wrap"><table><thead><tr><th>Registry ID</th><th>Person</th><th>Address</th><th>Status</th></tr></thead><tbody>
                     {attendance.absent.map((row) => (
                       <tr key={row.person_id}>
+                        <td><strong>{row.number ?? "—"}</strong></td>
                         <td><div className="person-cell"><span className="person-avatar">{(row.name || "?").charAt(0).toUpperCase()}</span><strong>{row.name}</strong></div></td>
+                        <td>{row.address || "—"}</td>
                         <td><span className="pill offline">absent</span></td>
                       </tr>
                     ))}
@@ -987,16 +1592,86 @@ function App() {
 
           {page === "register" && (
             <>
-              <section className="page-heading"><div><div className="eyebrow">IDENTITY MANAGEMENT</div><h1>Register a person</h1><p>Create a local identity using a name and a photo containing a clearly visible face.</p></div></section>
+              <section className="page-heading"><div><div className="eyebrow">IDENTITY MANAGEMENT</div><h1>Register a person</h1><p>Create a local identity using a name and up to 5 photos of the face from different angles.</p></div></section>
               <section className="registration-layout">
                 <form className="panel form-panel" onSubmit={registerPerson}>
                   <div className="panel-heading"><div><h2>Person details</h2><p>The image will be processed by your local API.</p></div></div>
                   <div className="field-group"><label className="field-label" htmlFor="person-name">Full name</label><input id="person-name" className="text-input" value={personName} onChange={(e) => setPersonName(e.target.value)} placeholder="e.g. Alex Morgan" maxLength={100} required /></div>
-                  <div className="field-group"><label className="field-label">Face image</label><input ref={registerInput} className="hidden-input" type="file" accept="image/*" onChange={(e) => chooseImage(e.target.files?.[0], "register")} /><button type="button" className={`upload-zone register-upload ${registrationPreview ? "has-preview" : ""}`} onClick={() => registerInput.current?.click()}>{registrationPreview ? <img src={registrationPreview} alt="Selected registration input" /> : <><span className="upload-icon">↑</span><strong>Upload a face photo</strong><span>Click to browse your computer</span><small>JPG, PNG, WEBP · Maximum 10 MB</small></>}</button>{registrationFile && <div className="file-selected">✓ {registrationFile.name}</div>}</div>
-                  <div className="privacy-note"><span>⌂</span><div><strong>Local storage</strong><p>Registration is sent to your configured local backend, which stores the face embedding and image in its registry.</p></div></div>
-                  <button className="primary-button full-button" disabled={busy || backend !== "online" || !personName.trim() || !registrationFile}>{busy ? "Registering…" : "＋  Register person"}</button>
+                  <div className="field-group"><label className="field-label" htmlFor="person-address">Address <small>(optional)</small></label><input id="person-address" className="text-input" value={personAddress} onChange={(e) => setPersonAddress(e.target.value)} placeholder="e.g. 12 Galle Road, Colombo 03" maxLength={300} /></div>
+                  <div className="field-group"><label className="field-label" htmlFor="person-remarks">Greeting / remarks <small>(optional, shown when the person is recognised)</small></label><input id="person-remarks" className="text-input" value={personRemarks} onChange={(e) => setPersonRemarks(e.target.value)} placeholder="e.g. Welcome back, Dr. Silva" maxLength={300} /></div>
+                  <div className="field-group">
+                    <label className="field-label">Face photos <small>({regPhotos.length} of {MAX_PHOTOS} · 5 photos from different angles work best)</small></label>
+                    <div className="mode-toggle" role="radiogroup" aria-label="Photo source">
+                      <button type="button" role="radio" aria-checked={registerSource === "upload"} className={`mode-option ${registerSource === "upload" ? "active" : ""}`} onClick={() => switchRegisterSource("upload")}>Upload photos</button>
+                      <button type="button" role="radio" aria-checked={registerSource === "webcam"} className={`mode-option ${registerSource === "webcam" ? "active" : ""}`} onClick={() => switchRegisterSource("webcam")}>Use webcam (5 photos)</button>
+                    </div>
+                    <input ref={registerInput} className="hidden-input" type="file" accept="image/*" multiple onChange={(e) => addRegisterPhotos(e.target.files)} />
+
+                    {registerSource === "upload" && (
+                      <button type="button" className="upload-zone register-upload" disabled={regPhotos.length >= MAX_PHOTOS} onClick={() => registerInput.current?.click()}><span className="upload-icon">↑</span><strong>{regPhotos.length >= MAX_PHOTOS ? "5 photos added" : "Add face photos"}</strong><span>Front, left, right, up and down views work best</span><small>JPG, PNG, WEBP · Maximum 10 MB each · up to {MAX_PHOTOS}</small></button>
+                    )}
+
+                    {registerSource === "webcam" && (
+                      <div className="webcam-box">
+                        <div className="live-stage register-stage">
+                          <video
+                            ref={regVideoRef}
+                            className="live-video"
+                            playsInline
+                            muted
+                            style={{ display: regCamOn ? "block" : "none" }}
+                          />
+                          {!regCamOn && (
+                            <div className="live-placeholder">
+                              <span className="upload-icon">◉</span>
+                              <strong>{regPhotos.length >= MAX_PHOTOS ? "All 5 photos taken" : "Camera is off"}</strong>
+                              <span>{regPhotos.length >= MAX_PHOTOS ? "Check the photos below, then press Register person." : "Press Start camera, then follow the instructions for each of the 5 photos."}</span>
+                            </div>
+                          )}
+                          {regPose >= 0 && (
+                            <div className="pose-banner" aria-live="polite">
+                              <small>Photo {regPose + 1} of {MAX_PHOTOS}</small>
+                              <strong>{REG_POSES[regPose]}</strong>
+                            </div>
+                          )}
+                          {regCountdown > 0 && <div className="countdown" aria-live="assertive">{regCountdown}</div>}
+                        </div>
+
+                        <div className="webcam-actions">
+                          {!regCamOn ? (
+                            regPhotos.length >= MAX_PHOTOS ? (
+                              <button type="button" className="secondary-button" onClick={retakeRegisterPhotos} disabled={regCamBusy}>↻ Retake all 5 photos</button>
+                            ) : (
+                              <button type="button" className="primary-button" onClick={startRegisterCamera} disabled={regCamBusy}>
+                                {regCamBusy ? "Starting…" : "◉  Start camera"}
+                              </button>
+                            )
+                          ) : (
+                            <>
+                              <button type="button" className="primary-button" onClick={startGuidedCapture} disabled={regPose >= 0}>{regPose >= 0 ? "Taking photos…" : "● Take the 5 photos"}</button>
+                              <button type="button" className="secondary-button" onClick={stopRegisterCamera}>■ Stop</button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {regPhotos.length > 0 && (
+                      <div className="photo-strip" aria-label="Photos to register">
+                        {regPhotos.map((photo, index) => (
+                          <div className="photo-thumb" key={photo.url}>
+                            <img src={photo.url} alt={`Registration photo ${index + 1}`} />
+                            <button type="button" aria-label={`Remove photo ${index + 1}`} onClick={() => removeRegisterPhoto(index)} disabled={regPose >= 0}>×</button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {regPhotos.length > 0 && regPhotos.length < MAX_PHOTOS && registerSource === "upload" && <div className="file-selected">{regPhotos.length} photo{regPhotos.length === 1 ? "" : "s"} added. More angles make recognition more reliable.</div>}
+                  </div>
+                  <div className="privacy-note"><span>⌂</span><div><strong>Local storage</strong><p>Registration is sent to your configured local backend, which stores the face embedding and image in its registry. The webcam takes 5 photos, one after each countdown, and nothing is saved until you press Register person. The camera turns off after the fifth photo.</p></div></div>
+                  <button className="primary-button full-button" disabled={busy || backend !== "online" || !personName.trim() || regPhotos.length === 0 || regPose >= 0}>{busy ? "Registering…" : "＋  Register person"}</button>
                 </form>
-                <div className="panel guidance-panel"><div className="guidance-art">◎</div><h2>For best results</h2><ul><li>Use a clear image with one visible face.</li><li>Prefer good lighting and a forward-facing view.</li><li>Avoid heavy blur, filters, or extreme angles.</li><li>Only register images you have permission to use.</li></ul><div className="guidance-divider" /><div className="guidance-stat"><span>People registered</span><strong>{people.length}</strong></div><button className="text-button" onClick={() => goTo("people")}>View registered people →</button></div>
+                <div className="panel guidance-panel"><div className="guidance-art">◎</div><h2>For best results</h2><ul><li>Use clear images with one visible face each, all of the same person.</li><li>Take 5 photos: straight, a little left, a little right, chin up, chin down.</li><li>Prefer good lighting. Avoid heavy blur, filters or hats and sunglasses.</li><li>With the webcam, follow the on-screen instruction and the 3-second countdown for each photo.</li><li>Only register images you have permission to use.</li></ul><div className="guidance-divider" /><div className="guidance-stat"><span>People registered</span><strong>{people.length}</strong></div><button className="text-button" onClick={() => goTo("people")}>View registered people →</button></div>
               </section>
             </>
           )}
@@ -1007,7 +1682,21 @@ function App() {
               <section className="panel people-panel">
                 <div className="panel-heading"><div><h2>Identity registry</h2><p>{people.length} registered {people.length === 1 ? "person" : "people"}</p></div><button className="secondary-button" onClick={loadPeople} disabled={loadingPeople}>{loadingPeople ? "Refreshing…" : "↻ Refresh"}</button></div>
                 {loadingPeople && people.length === 0 ? <div className="empty-state"><span>Loading registry…</span></div> : people.length === 0 ? <div className="empty-state"><div className="empty-icon">♙</div><strong>No people registered yet</strong><span>Register a person to begin building your local identity registry.</span><button className="primary-button" onClick={() => goTo("register")}>Register first person</button></div> : (
-                  <div className="table-wrap"><table><thead><tr><th>Person</th><th>Registry ID</th><th>Action</th></tr></thead><tbody>{people.map((person, index) => { const id = person.id || person.person_id; return <tr key={id || `${person.name}-${index}`}><td><div className="person-cell"><span className="person-avatar">{(person.name || "?").charAt(0).toUpperCase()}</span><strong>{person.name || "Unnamed person"}</strong></div></td><td><code>{id || "—"}</code></td><td><button className="delete-button" disabled={!id} onClick={() => deletePerson(person)}>Remove</button></td></tr>; })}</tbody></table></div>
+                  <div className="table-wrap"><table><thead><tr><th>Registry ID</th><th>Person</th><th>Address</th><th>Greeting / remarks</th><th>Photos</th><th>Action</th></tr></thead><tbody>{people.map((person, index) => { const id = person.id || person.person_id; const editing = editingId === id; return <tr key={id || `${person.name}-${index}`}><td><strong>{person.number ?? "—"}</strong></td><td><div className="person-cell"><span className="person-avatar">{(person.name || "?").charAt(0).toUpperCase()}</span><strong>{person.name || "Unnamed person"}</strong></div></td>{editing ? <><td><input className="text-input" value={editAddress} onChange={(e) => setEditAddress(e.target.value)} maxLength={300} aria-label="Address" /></td><td><input className="text-input" value={editRemarks} onChange={(e) => setEditRemarks(e.target.value)} maxLength={300} aria-label="Greeting or remarks" /></td><td>{person.photos ?? 1}</td><td><button className="primary-button" onClick={saveEdit}>Save</button> <button className="secondary-button" onClick={() => setEditingId("")}>Cancel</button></td></> : <><td>{person.address || "—"}</td><td>{person.remarks || "—"}</td><td>{person.photos ?? 1}</td><td><button className="secondary-button" disabled={!id} onClick={() => startEdit(person)}>Edit</button> <button className="delete-button" disabled={!id} onClick={() => deletePerson(person)}>Remove</button></td></>}</tr>; })}</tbody></table></div>
+                )}
+              </section>
+            </>
+          )}
+
+          {page === "security" && (
+            <>
+              <section className="page-heading"><div><div className="eyebrow">SECURITY</div><h1>Spoof attempts</h1><p>Times a registered person's face was recognised but judged to be a photo or a screen. Kept on this computer only.</p></div></section>
+              <section className="panel people-panel">
+                <div className="panel-heading"><div><h2>Recent attempts</h2><p>{spoofLog ? `${spoofLog.total} recorded in total` : "Loading…"}</p></div></div>
+                {!spoofLog || spoofLog.attempts.length === 0 ? (
+                  <div className="empty-state"><div className="empty-icon">✓</div><strong>No spoof attempts recorded</strong><span>When someone holds up a photo or a phone screen of a registered person, it is listed here.</span></div>
+                ) : (
+                  <div className="table-wrap"><table><thead><tr><th>Time</th><th>Looked like</th><th>Match</th><th>Real-face score</th></tr></thead><tbody>{spoofLog.attempts.map((item, index) => <tr key={`${item.seen_at}-${index}`}><td>{item.local_time.replace("T", " ")}</td><td><strong>{item.person_name || item.person_id}</strong></td><td>{typeof item.similarity === "number" ? item.similarity.toFixed(2) : "—"}</td><td>{typeof item.real_score === "number" ? item.real_score.toFixed(2) : "—"}</td></tr>)}</tbody></table></div>
                 )}
               </section>
             </>

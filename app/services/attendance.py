@@ -1,15 +1,25 @@
-"""Daily attendance: the first and last time each registered person was seen.
+"""Daily attendance, worked out from "sightings".
 
-One row per person per day. Only identities registered in FacialIQ can mark
-attendance. Dataset (LFW) matches and unknown faces are never logged.
-Times are stored in the server computer's local time.
+A sighting is one row saying "person X was seen at time T by computer D".
+Sightings are only ever added, never edited, so the data of many computers
+can be merged by taking the union (each sighting has a unique id). First
+seen, last seen, visits and hours worked are calculated from the sightings.
+
+Only identities registered in FacialIQ can be seen. Dataset (LFW) matches
+and unknown faces are never logged. Times are stored in UTC and shown in
+the site's time zone (see settings.py).
+
+Hours worked = last seen minus first seen. It includes breaks in between.
 """
 
 import csv
 import io
-from datetime import date, datetime
+import threading
+import uuid
+from datetime import date, datetime, timedelta, timezone
 
-from app.database import get_connection
+from app import settings
+from app.database import get_connection, get_device_id
 
 
 # Seen again after at least this many seconds counts as a new "visit".
@@ -20,118 +30,196 @@ VISIT_GAP_SECONDS = 300
 # borderline match cannot mark the wrong person present.
 ATTENDANCE_MIN_SIMILARITY = 0.50
 
-
-_TABLE_SQL = """
-    CREATE TABLE IF NOT EXISTS attendance (
-        person_id TEXT NOT NULL,
-        person_name TEXT NOT NULL,
-        day TEXT NOT NULL,
-        first_seen TEXT NOT NULL,
-        last_seen TEXT NOT NULL,
-        visits INTEGER NOT NULL DEFAULT 1,
-        PRIMARY KEY (person_id, day)
-    )
-"""
+_last_logged = {}  # person_id -> time of the last stored sighting
+_lock = threading.Lock()
+_device_id = None
 
 
-def _ensure_table(connection):
-    """Create the attendance table if it does not exist yet.
-
-    This keeps attendance working even if the database was created before
-    the attendance feature was added.
-    """
-    connection.execute(_TABLE_SQL)
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS idx_attendance_day ON attendance (day)"
-    )
+def _device():
+    global _device_id
+    if _device_id is None:
+        _device_id = get_device_id()
+    return _device_id
 
 
-def _now():
-    return datetime.now().replace(microsecond=0)
+def worked_seconds(first_seen, last_seen):
+    """Seconds between the first and last sighting (never negative)."""
+    try:
+        delta = datetime.fromisoformat(last_seen.replace("Z", "+00:00")) - datetime.fromisoformat(
+            first_seen.replace("Z", "+00:00")
+        )
+    except (AttributeError, TypeError, ValueError):
+        return 0
+    return max(0, int(delta.total_seconds()))
+
+
+def format_duration(seconds):
+    """3725 -> '1h 02m'. Under an hour -> '12m'."""
+    minutes = int(seconds) // 60
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
 
 
 def _clean_day(value):
     """Return a YYYY-MM-DD string, or raise ValueError."""
     if value is None:
-        return date.today().isoformat()
+        return settings.local_today().isoformat()
     try:
         return date.fromisoformat(value).isoformat()
     except ValueError as exc:
         raise ValueError("Date must look like 2026-11-12.") from exc
 
 
-def log_sighting(person_id, now=None):
+def _as_utc(moment):
+    if moment is None:
+        return settings.utc_now()
+    if moment.tzinfo is None:  # a naive time is local time at the site
+        return settings.local_to_utc(moment)
+    return moment.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def _aggregate(connection, start_utc, end_utc, person_id=None):
+    """First/last sighting and visit count per person between two UTC times."""
+    query = f"""
+        WITH s AS (
+            SELECT person_id, seen_at,
+                   CAST(strftime('%s', seen_at) AS INTEGER)
+                   - LAG(CAST(strftime('%s', seen_at) AS INTEGER))
+                         OVER (PARTITION BY person_id ORDER BY seen_at) AS gap
+            FROM sightings
+            WHERE seen_at >= ? AND seen_at < ?
+            {"AND person_id = ?" if person_id else ""}
+        )
+        SELECT person_id,
+               MIN(seen_at) AS first_seen,
+               MAX(seen_at) AS last_seen,
+               1 + COALESCE(SUM(CASE WHEN gap >= ? THEN 1 ELSE 0 END), 0) AS visits
+        FROM s
+        GROUP BY person_id
+        ORDER BY first_seen, person_id
+    """
+    params = [start_utc, end_utc] + ([person_id] if person_id else []) + [VISIT_GAP_SECONDS]
+    return connection.execute(query, params).fetchall()
+
+
+def _details(connection, person_ids):
+    """name, number, address and remarks of each person id."""
+    details = {}
+    ids = list(person_ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        for row in connection.execute(
+            f"SELECT id, name, person_number, COALESCE(address, '') AS address, "
+            f"COALESCE(remarks, '') AS remarks FROM identities WHERE id IN ({marks})",
+            chunk,
+        ):
+            details[row["id"]] = {
+                "name": row["name"],
+                "number": row["person_number"],
+                "address": row["address"],
+                "remarks": row["remarks"],
+            }
+    return details
+
+
+def _row_to_dict(row, detail):
+    detail = detail or {}
+    first = settings.to_local_iso(row["first_seen"])
+    last = settings.to_local_iso(row["last_seen"])
+    seconds = worked_seconds(first, last)
+    return {
+        "person_id": row["person_id"],
+        "number": detail.get("number"),
+        "name": detail.get("name") or row["person_id"],
+        "address": detail.get("address", ""),
+        "remarks": detail.get("remarks", ""),
+        "first_seen": first,
+        "last_seen": last,
+        "visits": row["visits"],
+        "seconds": seconds,
+        "hours": round(seconds / 3600, 2),
+        "duration": format_duration(seconds),
+    }
+
+
+def log_sighting(person_id, now=None, similarity=None):
     """Record that a registered person was seen now.
 
     Returns a dict whose status is "checked_in" (first time today)
-    or "updated" (already marked today; last_seen refreshed).
+    or "updated" (already seen today; last_seen refreshed).
+
+    The same person is stored at most once per SIGHTING_MIN_INTERVAL_SECONDS
+    so a person standing in front of the camera does not fill the database.
     """
-    now = now or _now()
-    day = now.date().isoformat()
-    stamp = now.isoformat(timespec="seconds")
+    moment = _as_utc(now)
+    local_day = settings.to_local_iso(settings.iso_utc(moment))[:10]
+    start, end = settings.local_day_bounds(local_day)
 
     with get_connection() as connection:
-        _ensure_table(connection)
-
         person = connection.execute(
-            "SELECT id, name FROM identities WHERE id = ?",
+            "SELECT id, name, person_number, COALESCE(address, '') AS address, "
+            "COALESCE(remarks, '') AS remarks FROM identities WHERE id = ? AND deleted = 0",
             (person_id,),
         ).fetchone()
 
         if person is None:
             raise KeyError("Registered identity not found.")
 
-        row = connection.execute(
-            """
-            SELECT first_seen, last_seen, visits
-            FROM attendance
-            WHERE person_id = ? AND day = ?
-            """,
-            (person["id"], day),
+        had_earlier = connection.execute(
+            "SELECT 1 FROM sightings WHERE person_id = ? AND seen_at >= ? AND seen_at < ? LIMIT 1",
+            (person["id"], start, end),
         ).fetchone()
 
-        if row is None:
+        with _lock:
+            last = _last_logged.get(person["id"])
+            throttled = (
+                last is not None
+                and abs((moment - last).total_seconds()) < settings.SIGHTING_MIN_INTERVAL_SECONDS
+                and had_earlier is not None
+            )
+            if not throttled:
+                _last_logged[person["id"]] = moment
+
+        if not throttled:
             connection.execute(
                 """
-                INSERT INTO attendance
-                    (person_id, person_name, day, first_seen, last_seen, visits)
-                VALUES (?, ?, ?, ?, ?, 1)
+                INSERT INTO sightings
+                    (id, person_id, device_id, site_id, seen_at, similarity, synced)
+                VALUES (?, ?, ?, ?, ?, ?, 0)
                 """,
-                (person["id"], person["name"], day, stamp, stamp),
+                (
+                    str(uuid.uuid4()),
+                    person["id"],
+                    _device(),
+                    settings.SITE_ID,
+                    settings.iso_utc(moment),
+                    None if similarity is None else float(similarity),
+                ),
             )
-            return {
-                "status": "checked_in",
-                "person_id": person["id"],
-                "name": person["name"],
-                "day": day,
-                "first_seen": stamp,
-                "last_seen": stamp,
-                "visits": 1,
-            }
 
-        previous = datetime.fromisoformat(row["last_seen"])
-        gap = (now - previous).total_seconds()
-        visits = row["visits"] + (1 if gap >= VISIT_GAP_SECONDS else 0)
-        last_seen = max(stamp, row["last_seen"])
+        row = _aggregate(connection, start, end, person["id"])[0]
 
-        connection.execute(
-            """
-            UPDATE attendance
-            SET last_seen = ?, visits = ?, person_name = ?
-            WHERE person_id = ? AND day = ?
-            """,
-            (last_seen, visits, person["name"], person["id"], day),
-        )
-
-        return {
-            "status": "updated",
-            "person_id": person["id"],
+    summary = _row_to_dict(
+        row,
+        {
             "name": person["name"],
-            "day": day,
-            "first_seen": row["first_seen"],
-            "last_seen": last_seen,
-            "visits": visits,
-        }
+            "number": person["person_number"],
+            "address": person["address"],
+            "remarks": person["remarks"],
+        },
+    )
+    return {
+        "status": "updated" if had_earlier else "checked_in",
+        "person_id": summary["person_id"],
+        "number": summary["number"],
+        "name": summary["name"],
+        "day": local_day,
+        "first_seen": summary["first_seen"],
+        "last_seen": summary["last_seen"],
+        "visits": summary["visits"],
+        "duration": summary["duration"],
+    }
 
 
 def mark_from_result(result):
@@ -150,7 +238,7 @@ def mark_from_result(result):
         }
 
     try:
-        return log_sighting(result["registered_id"])
+        return log_sighting(result["registered_id"], similarity=result["similarity"])
     except KeyError:
         return {"status": "not_applicable"}
 
@@ -158,45 +246,32 @@ def mark_from_result(result):
 def list_attendance(day=None):
     """Return who was present on a day and which registered people were not."""
     day = _clean_day(day)
+    start, end = settings.local_day_bounds(day)
 
     with get_connection() as connection:
-        _ensure_table(connection)
-
-        present_rows = connection.execute(
-            """
-            SELECT person_id, person_name, first_seen, last_seen, visits
-            FROM attendance
-            WHERE day = ?
-            ORDER BY first_seen, person_name
-            """,
-            (day,),
-        ).fetchall()
+        rows = _aggregate(connection, start, end)
+        details = _details(connection, [r["person_id"] for r in rows])
 
         # Only people who were already registered on that day can be absent.
         registered_rows = connection.execute(
             """
-            SELECT id, name
+            SELECT id, name, person_number, COALESCE(address, '') AS address
             FROM identities
-            WHERE date(created_at, 'localtime') <= ?
+            WHERE deleted = 0 AND created_at < ?
             ORDER BY name
             """,
-            (day,),
+            (end,),
         ).fetchall()
 
-    present = [
-        {
-            "person_id": row["person_id"],
-            "name": row["person_name"],
-            "first_seen": row["first_seen"],
-            "last_seen": row["last_seen"],
-            "visits": row["visits"],
-        }
-        for row in present_rows
-    ]
-
-    present_ids = {row["person_id"] for row in present_rows}
+    present = [_row_to_dict(row, details.get(row["person_id"])) for row in rows]
+    present_ids = {row["person_id"] for row in rows}
     absent = [
-        {"person_id": row["id"], "name": row["name"]}
+        {
+            "person_id": row["id"],
+            "number": row["person_number"],
+            "name": row["name"],
+            "address": row["address"],
+        }
         for row in registered_rows
         if row["id"] not in present_ids
     ]
@@ -219,38 +294,66 @@ def _safe_cell(value):
 
 def export_attendance_csv(start=None, end=None):
     """Return attendance rows between two dates (inclusive) as CSV text."""
-    start = _clean_day(start) if start else "0000-01-01"
-    end = _clean_day(end) if end else "9999-12-31"
+    start = _clean_day(start) if start else None
+    end = _clean_day(end) if end else None
 
-    if start > end:
+    if start and end and start > end:
         raise ValueError("Start date must not be after the end date.")
 
-    with get_connection() as connection:
-        _ensure_table(connection)
+    out = []
 
-        rows = connection.execute(
-            """
-            SELECT day, person_name, person_id, first_seen, last_seen, visits
-            FROM attendance
-            WHERE day BETWEEN ? AND ?
-            ORDER BY day, person_name
-            """,
-            (start, end),
-        ).fetchall()
+    with get_connection() as connection:
+        bounds = connection.execute(
+            "SELECT MIN(seen_at) AS lo, MAX(seen_at) AS hi FROM sightings"
+        ).fetchone()
+
+        if bounds["lo"]:
+            first_day = max(date.fromisoformat(settings.to_local_iso(bounds["lo"])[:10]),
+                            date.fromisoformat(start) if start else date.min)
+            last_day = min(date.fromisoformat(settings.to_local_iso(bounds["hi"])[:10]),
+                           date.fromisoformat(end) if end else date.max)
+
+            day = first_day
+            count = 0
+            while day <= last_day and count < 3700:
+                lo, hi = settings.local_day_bounds(day)
+                rows = _aggregate(connection, lo, hi)
+                details = _details(connection, [r["person_id"] for r in rows])
+                out.extend(
+                    (day.isoformat(), _row_to_dict(r, details.get(r["person_id"])))
+                    for r in rows
+                )
+                day += timedelta(days=1)
+                count += 1
+
+    out.sort(key=lambda item: (item[0], item[1]["name"]))
 
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(
-        ["date", "name", "person_id", "first_seen", "last_seen", "visits"]
+        [
+            "date",
+            "registry_id",
+            "name",
+            "address",
+            "first_seen",
+            "last_seen",
+            "hours_worked",
+            "duration",
+            "visits",
+        ]
     )
-    for row in rows:
+    for day_text, row in out:
         writer.writerow(
             [
-                row["day"],
-                _safe_cell(row["person_name"]),
-                _safe_cell(row["person_id"]),
+                day_text,
+                row["number"] if row["number"] is not None else "",
+                _safe_cell(row["name"]),
+                _safe_cell(row["address"]),
                 row["first_seen"][11:19],
                 row["last_seen"][11:19],
+                f"{row['seconds'] / 3600:.2f}",
+                row["duration"],
                 row["visits"],
             ]
         )

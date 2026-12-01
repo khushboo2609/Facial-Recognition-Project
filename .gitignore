@@ -1,0 +1,34 @@
+# ---- private or generated files: never upload these ----
+facialiq.env
+.env
+storage/
+arcface_env/
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.part
+
+# downloaded automatically on first start
+models/anti_spoof/*.onnx
+
+# frontend
+node_modules/
+frontend/dist/
+
+# local backups and update packages
+backup_*/
+*.zip
+*.bak
+
+# cloud service secrets
+cloud_service/.env
+
+# big downloads, not needed to run the app
+dataset/
+*.tgz
+*.tar
+*.tar.gz

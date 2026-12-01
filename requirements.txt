@@ -5,4 +5,5 @@ numpy
 opencv-python
 insightface
 onnxruntime
-pandas
+faiss-cpu
+tzdata

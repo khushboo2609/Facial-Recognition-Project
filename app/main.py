@@ -1,3 +1,4 @@
+
 import logging
 from contextlib import asynccontextmanager
 from app.database import initialize_database
@@ -14,6 +15,8 @@ from app.services.attendance import (
     mark_from_result,
 )
 
+from app import settings
+from app.services import gallery, liveness, spoof_log, sync
 from app.services.recognition import (
     DEFAULT_THRESHOLD,
     load_recognition_resources,
@@ -25,9 +28,11 @@ from app.services.recognition import (
 
 
 from app.services.registration import (
-    register_person,
+    register_person_photos,
     list_registered,
     delete_person,
+    get_remarks,
+    update_details,
 )
 
 
@@ -39,7 +44,13 @@ async def lifespan(app: FastAPI):
     """Initialize the database and load recognition resources at startup."""
     initialize_database()
     load_recognition_resources()
+    if liveness.REQUIRED:
+        # Load (or download) the anti-spoofing models now, not on the first frame.
+        liveness.antispoof.load()
+    gallery.size()  # load the registered people into the vector index now
+    sync.start_background()  # no-op unless a cloud is configured
     yield
+    sync.stop_background()
 
 
 app = FastAPI(
@@ -64,6 +75,7 @@ Welcome to the API documentation for the ArcFace face recognition project.
 4. View or delete registered identities.
 """,
     version="1.0.0",
+    lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
     openapi_tags=[
@@ -78,6 +90,10 @@ Welcome to the API documentation for the ArcFace face recognition project.
         {
             "name": "Identity Management",
             "description": "Register new people, list registered identities, and delete registrations."
+        },
+        {
+            "name": "Sync",
+            "description": "Offline-first sync with the cloud."
         },
         {
             "name": "Attendance",
@@ -114,6 +130,20 @@ def health():
         "model": "buffalo_l",
         "provider": "CPUExecutionProvider",
         "gallery_size": resources["gallery_size"],
+        "registered_count": gallery.size(),
+        "indexed_vectors": gallery.vector_count(),
+        "vector_index": gallery.index_kind(),
+        "site_id": sync.settings.SITE_ID,
+        "cloud_sync": sync.configured(),
+        "detector_size": settings.DET_SIZE,
+        "quality_check": settings.QUALITY_CHECK,
+        "match_margin": settings.MATCH_MARGIN,
+        "strict_antispoof": settings.STRICT_ANTISPOOF,
+        "real_threshold": liveness.antispoof.REAL_THRESHOLD,
+        "frames_required": liveness.FRAMES_REQUIRED,
+        "liveness_required": liveness.REQUIRED,
+        "antispoof_ready": liveness.antispoof.ready() if liveness.REQUIRED else None,
+        "antispoof_error": liveness.antispoof.last_error() if liveness.REQUIRED else None,
     }
 
 
@@ -160,29 +190,51 @@ async def recognize(
 @app.post("/register", tags=["Identity Management"])
 async def register(
     name: str = Query(..., min_length=1, max_length=100),
-    file: UploadFile = File(...),
+    address: str = Query("", max_length=300),
+    remarks: str = Query("", max_length=300, description="Greeting or remarks shown when the person is recognised."),
+    files: list[UploadFile] = File(
+        default=[],
+        description=f"1 to {settings.MAX_PHOTOS} photos of the same person from different angles.",
+    ),
+    file: UploadFile | None = File(None, description="A single photo (same as sending one in `files`)."),
 ):
-    if file.content_type and not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=415, detail="Upload an image file.")
+    uploads = list(files or [])
+    if file is not None:
+        uploads.insert(0, file)
 
-    contents = await file.read()
+    if not uploads:
+        raise HTTPException(status_code=400, detail="Upload at least one photo.")
 
-    if not contents:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(uploads) > settings.MAX_PHOTOS:
+        raise HTTPException(
+            status_code=400, detail=f"At most {settings.MAX_PHOTOS} photos can be used."
+        )
 
-    if len(contents) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Image exceeds 10 MB.")
+    images = []
+    for upload in uploads:
+        if upload.content_type and not upload.content_type.startswith("image/"):
+            raise HTTPException(status_code=415, detail="Upload image files only.")
 
-    image = cv2.imdecode(
-        np.frombuffer(contents, dtype=np.uint8),
-        cv2.IMREAD_COLOR,
-    )
+        contents = await upload.read()
 
-    if image is None:
-        raise HTTPException(status_code=400, detail="Invalid image.")
+        if not contents:
+            raise HTTPException(status_code=400, detail="An uploaded file is empty.")
+
+        if len(contents) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Image exceeds 10 MB.")
+
+        image = cv2.imdecode(
+            np.frombuffer(contents, dtype=np.uint8),
+            cv2.IMREAD_COLOR,
+        )
+
+        if image is None:
+            raise HTTPException(status_code=400, detail="Invalid image.")
+
+        images.append(image)
 
     try:
-        return register_person(name, image)
+        return register_person_photos(name, images, address, remarks)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -190,6 +242,33 @@ async def register(
 @app.get("/registered", tags=["Identity Management"])
 def get_registered():
     return {"identities": list_registered()}
+
+
+@app.patch("/registered/{person_id}", tags=["Identity Management"])
+def edit_registered(
+    person_id: str,
+    address: str | None = Query(None, max_length=300),
+    remarks: str | None = Query(None, max_length=300),
+):
+    """Change a person's address and/or remarks (greeting)."""
+    try:
+        return update_details(person_id, address, remarks)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/computer", tags=["Sync"])
+def edit_computer(
+    branch: str = Query("", max_length=200),
+    address: str = Query("", max_length=300),
+):
+    """Set this computer's branch name and address (shown in the cloud)."""
+    try:
+        return sync.set_computer_info(branch, address)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.delete("/registered/{person_id}", tags=["Identity Management"])
@@ -232,6 +311,14 @@ async def compare_galleries(
     file: UploadFile = File(...),
     mode: str = Query("both", pattern="^(registered|lfw|both)$"),
     threshold: float = Query(DEFAULT_THRESHOLD, ge=0.0, le=1.0),
+    check_liveness: bool = Query(
+        False,
+        description="Also judge whether the face is real or a photo/screen.",
+    ),
+    quality_check: bool = Query(
+        False,
+        description="Skip poor frames (too small, blurry, dark, turned) and say what to fix.",
+    ),
     mark_attendance: bool = Query(
         False,
         description=(
@@ -276,6 +363,7 @@ async def compare_galleries(
             image,
             threshold=threshold,
             mode=mode,
+            enforce_quality=quality_check,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -283,11 +371,38 @@ async def compare_galleries(
             detail=str(exc),
         ) from exc
 
+    # Anti-spoofing: is this a real face or a photo / phone screen?
+    # Only a recognised, good-quality face needs it, so frames of strangers
+    # and poor frames skip the two extra models (saves CPU time).
+    if (
+        liveness.REQUIRED
+        and (check_liveness or mark_attendance)
+        and result.get("bbox")
+        and result.get("status") == "recognized"
+    ):
+        result["liveness"] = liveness.check_face(image, result["bbox"])
+        if result["liveness"]["status"] == "spoof":
+            try:
+                spoof_log.log_attempt(result)
+            except Exception:  # noqa: BLE001 - logging must never break recognition
+                logger.exception("Could not log a spoof attempt")
+
+    # The greeting is only shown for a face that passed the live check.
+    if (
+        result.get("status") == "recognized"
+        and result.get("registered_id")
+        and (result.get("liveness") or {}).get("status") != "spoof"
+    ):
+        details = get_remarks(result["registered_id"])
+        result["remarks"] = details["remarks"]
+        result["person_number"] = details["number"]
+
     if mark_attendance:
         # Attendance must never break recognition. If saving fails, the
         # recognition result is still returned and the error is reported.
         try:
-            result["attendance"] = mark_from_result(result)
+            blocked = liveness.gate(result) if liveness.REQUIRED else None
+            result["attendance"] = blocked or mark_from_result(result)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Could not mark attendance")
             result["attendance"] = {
@@ -296,6 +411,36 @@ async def compare_galleries(
             }
 
     return result
+
+
+@app.get("/spoof-attempts", tags=["Attendance"])
+def get_spoof_attempts(limit: int = Query(100, ge=1, le=1000)):
+    """Recent times a registered face was recognised but judged fake."""
+    return spoof_log.list_attempts(limit)
+
+
+@app.get("/sync/status", tags=["Sync"])
+def sync_status():
+    """Is this computer online, and how much is waiting to be uploaded."""
+    return sync.get_status()
+
+
+@app.get("/sync/cloud-stats", tags=["Sync"])
+def sync_cloud_stats():
+    """How many people and attendance records the cloud holds, versus this computer."""
+    return sync.cloud_stats()
+
+
+@app.get("/sync/cloud-attendance", tags=["Sync"])
+def sync_cloud_attendance(day: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$")):
+    """Attendance of the whole site for one day, merged from all computers (from the cloud)."""
+    return sync.cloud_attendance(day)
+
+
+@app.post("/sync/now", tags=["Sync"])
+def sync_now():
+    """Run a sync round right now (waits for it to finish)."""
+    return sync.sync_once()
 
 
 _DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"

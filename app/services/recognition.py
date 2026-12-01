@@ -1,12 +1,16 @@
 import json
+import logging
 from pathlib import Path
 
 import cv2
 import numpy as np
 from insightface.app import FaceAnalysis
 
-from app.database import list_database_identities
+from app import settings
+from app.services import gallery
 
+
+logger = logging.getLogger("facialiq")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 GALLERY_FILE = PROJECT_ROOT / "embeddings" / "gallery_embeddings.npz"
@@ -20,23 +24,42 @@ _gallery_embeddings = None
 _gallery_labels = None
 
 
-def load_recognition_resources():
-    """Load InsightFace and the existing embedding gallery."""
-    global _model, _gallery_embeddings, _gallery_labels
+def load_model():
+    """Load only the InsightFace model (no gallery files needed)."""
+    global _model
 
     if _model is None:
+        # Only the two modules we use: face detection and the ArcFace
+        # embedding. buffalo_l also ships landmark and age/gender models that
+        # nothing here needs; skipping them saves CPU time on every frame.
         _model = FaceAnalysis(
             name="buffalo_l",
+            allowed_modules=["detection", "recognition"],
             providers=["CPUExecutionProvider"],
         )
-        _model.prepare(ctx_id=0, det_size=(640, 640))
+        _model.prepare(ctx_id=0, det_size=(settings.DET_SIZE, settings.DET_SIZE))
+
+    return _model
+
+
+def load_recognition_resources():
+    """Load InsightFace and the existing embedding gallery."""
+    global _gallery_embeddings, _gallery_labels
+
+    load_model()
+
+    if _gallery_embeddings is None and not GALLERY_FILE.exists():
+        # The dataset (LFW) gallery is optional. Registered people do not need it.
+        # Without it the app starts normally and "Dataset (LFW)" matching is empty.
+        logger.warning(
+            "Dataset gallery not found (%s). Starting without it; "
+            "only registered people can be recognised.",
+            GALLERY_FILE,
+        )
+        _gallery_embeddings = np.zeros((0, 512), dtype=np.float32)
+        _gallery_labels = np.array([], dtype=str)
 
     if _gallery_embeddings is None:
-        if not GALLERY_FILE.exists():
-            raise FileNotFoundError(
-                f"Gallery file not found: {GALLERY_FILE}"
-            )
-
         with np.load(GALLERY_FILE, allow_pickle=False) as data:
             embeddings = data["embeddings"].astype(np.float32)
             labels = data["labels"].astype(str)
@@ -63,61 +86,104 @@ def load_recognition_resources():
 
 
 
-def load_registered_gallery():
-    """Load registered face embeddings using SQLite as the source of truth."""
-    embeddings = []
-    labels = []
-    ids = []
-
-    empty_result = (
-        np.empty((0, 512), dtype=np.float32),
-        np.array([], dtype=str),
-        np.array([], dtype=str),
-    )
-
-    try:
-        people = list_database_identities()
-    except Exception as exc:
-        raise RuntimeError(
-            "Could not load registered identities from SQLite."
-        ) from exc
-
-    for person in people:
-        embedding_path = PROJECT_ROOT / person["embedding_path"]
-
-        if not embedding_path.is_file():
-            continue
-
-        try:
-            vector = np.asarray(
-                np.load(embedding_path, allow_pickle=False),
-                dtype=np.float32,
-            ).reshape(-1)
-        except (OSError, ValueError):
-            continue
-
-        if vector.shape != (512,):
-            continue
-
-        norm = np.linalg.norm(vector)
-
-        if not np.isfinite(norm) or norm == 0:
-            continue
-
-        embeddings.append(vector / norm)
-        labels.append(person["name"])
-        ids.append(person["id"])
-
-    if not embeddings:
-        return empty_result
-
-    return (
-        np.stack(embeddings).astype(np.float32),
-        np.asarray(labels, dtype=str),
-        np.asarray(ids, dtype=str),
+def _largest_face(faces):
+    return max(
+        faces,
+        key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
     )
 
 
+def _unit_embedding(face):
+    embedding = np.asarray(face.embedding, dtype=np.float32)
+    norm = np.linalg.norm(embedding)
+    if not np.isfinite(norm) or norm == 0:
+        raise ValueError("Could not create a valid face embedding.")
+    return embedding / norm
+
+
+QUALITY_MESSAGES = {
+    "low_confidence": "The face is not clear. Look at the camera.",
+    "too_small": "Move closer to the camera.",
+    "turned": "Look straight at the camera.",
+    "too_dark": "Too dark. Face the light.",
+    "too_bright": "Too bright. Avoid strong light on the face.",
+    "too_blurry": "Hold still. The picture is blurry.",
+}
+
+
+def assess_quality(image, face, allow_turn=False):
+    """Is this face good enough to match? Returns None when it is.
+
+    Otherwise {"reason": <code>, "message": <what to tell the person>}.
+    Cheap: a few array operations on the face box. `allow_turn` skips the
+    head-turn check (registration photos from different angles).
+    """
+    if not settings.QUALITY_CHECK:
+        return None
+
+    def bad(reason):
+        return {"reason": reason, "message": QUALITY_MESSAGES[reason]}
+
+    if float(face.det_score) < settings.MIN_DETECTION_SCORE:
+        return bad("low_confidence")
+
+    x1, y1, x2, y2 = [float(v) for v in face.bbox]
+    if min(x2 - x1, y2 - y1) < settings.MIN_FACE_PIXELS:
+        return bad("too_small")
+
+    # Head turn from the five landmarks: how far the nose sits from the
+    # middle of the eyes, relative to the distance between the eyes.
+    kps = getattr(face, "kps", None)
+    if not allow_turn and kps is not None and len(kps) >= 3:
+        eye_gap = abs(float(kps[1][0]) - float(kps[0][0]))
+        if eye_gap > 1:
+            middle = (float(kps[0][0]) + float(kps[1][0])) / 2
+            if abs(float(kps[2][0]) - middle) / eye_gap > settings.MAX_TURN:
+                return bad("turned")
+
+    height, width = image.shape[:2]
+    left, right = max(0, int(x1)), min(width, int(x2))
+    top, bottom = max(0, int(y1)), min(height, int(y2))
+    crop = image[top:bottom, left:right]
+    if crop.size == 0:
+        return bad("too_small")
+
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    brightness = float(gray.mean())
+    if brightness < settings.MIN_BRIGHTNESS:
+        return bad("too_dark")
+    if brightness > settings.MAX_BRIGHTNESS:
+        return bad("too_bright")
+
+    # Sharpness measured on a fixed-size copy so it does not depend on how
+    # large the face is in the picture.
+    sharpness = float(cv2.Laplacian(cv2.resize(gray, (96, 96)), cv2.CV_64F).var())
+    if sharpness < settings.MIN_SHARPNESS:
+        return bad("too_blurry")
+
+    return None
+
+
+def _is_ambiguous(hits, threshold):
+    """True when the best two people both pass and are almost equally close."""
+    if len(hits) < 2 or settings.MATCH_MARGIN <= 0:
+        return False
+    best, second = float(hits[0]["similarity"]), float(hits[1]["similarity"])
+    return best >= threshold and second >= threshold and (best - second) < settings.MATCH_MARGIN
+
+
+AMBIGUOUS_MESSAGE = "Two registered people look very alike. Try again, closer and facing the camera."
+
+
+def match_registered(embedding):
+    """Best registered match for a normalised embedding.
+
+    Returns (person_id, name, similarity), or None if nobody is registered.
+    """
+    best = gallery.search(embedding, 1)
+    if not best:
+        return None
+    return best[0]["id"], best[0]["name"], best[0]["similarity"]
 
 
 def recognize_image(image, threshold=DEFAULT_THRESHOLD):
@@ -139,25 +205,10 @@ def recognize_image(image, threshold=DEFAULT_THRESHOLD):
         }
 
     # Preserve the existing largest-face behavior.
-    face = max(
-        faces,
-        key=lambda f: (f.bbox[2] - f.bbox[0])
-        * (f.bbox[3] - f.bbox[1]),
-    )
-
-    embedding = np.asarray(face.embedding, dtype=np.float32)
-    norm = np.linalg.norm(embedding)
-
-    if norm == 0:
-        raise ValueError("Could not create a valid face embedding.")
-
-    embedding = embedding / norm
+    face = _largest_face(faces)
+    embedding = _unit_embedding(face)
 
     # Product recognition uses registered identities only.
-    registered_embeddings, registered_labels, registered_ids = (
-        load_registered_gallery()
-    )
-
     common = {
         "threshold": threshold,
         "detection_score": round(float(face.det_score), 4),
@@ -165,7 +216,9 @@ def recognize_image(image, threshold=DEFAULT_THRESHOLD):
         "bbox": [round(float(v), 2) for v in face.bbox],
     }
 
-    if len(registered_embeddings) == 0:
+    hits = gallery.search(embedding, 2)
+
+    if not hits:
         return {
             **common,
             "status": "unknown",
@@ -176,24 +229,22 @@ def recognize_image(image, threshold=DEFAULT_THRESHOLD):
             "message": "No identities are registered in FacialIQ.",
         }
 
-    scores = registered_embeddings @ embedding
-    best_index = int(np.argmax(scores))
-    best_similarity = float(scores[best_index])
-    matched = best_similarity >= threshold
+    best_similarity = float(hits[0]["similarity"])
+    ambiguous = _is_ambiguous(hits, threshold)
+    matched = best_similarity >= threshold and not ambiguous
 
-    return {
+    result = {
         **common,
         "status": "recognized" if matched else "unknown",
-        "identity": (
-            str(registered_labels[best_index]) if matched else None
-        ),
+        "identity": hits[0]["name"] if matched else None,
         "source": "registered" if matched else None,
-        "registered_id": (
-            str(registered_ids[best_index]) if matched else None
-        ),
+        "registered_id": hits[0]["id"] if matched else None,
         "similarity": round(best_similarity, 4),
     }
-
+    if ambiguous:
+        result["reason"] = "ambiguous"
+        result["message"] = AMBIGUOUS_MESSAGE
+    return result
 
 
 def evaluate_lfw_image(image, threshold=0.45):
@@ -211,19 +262,8 @@ def evaluate_lfw_image(image, threshold=0.45):
             "message": "No face detected in the uploaded image.",
         }
 
-    face = max(
-        faces,
-        key=lambda f: (f.bbox[2] - f.bbox[0])
-        * (f.bbox[3] - f.bbox[1]),
-    )
-
-    embedding = np.asarray(face.embedding, dtype=np.float32)
-    norm = np.linalg.norm(embedding)
-
-    if norm == 0:
-        raise ValueError("Could not create a valid face embedding.")
-
-    embedding = embedding / norm
+    face = _largest_face(faces)
+    embedding = _unit_embedding(face)
 
     # Use the dataset gallery loaded by load_recognition_resources().
     # These variable names must match the actual gallery variables
@@ -252,8 +292,14 @@ def evaluate_lfw_image(image, threshold=0.45):
 
 
 
-def compare_galleries_image(image, threshold=DEFAULT_THRESHOLD, mode="both"):
-    """Compare one detected face against the selected recognition gallery."""
+def compare_galleries_image(
+    image, threshold=DEFAULT_THRESHOLD, mode="both", enforce_quality=False
+):
+    """Compare one detected face against the selected recognition gallery.
+
+    With `enforce_quality` a poor frame (too small, blurry, dark, turned)
+    is not matched; the answer says what to fix instead.
+    """
     load_recognition_resources()
 
     if image is None or image.size == 0:
@@ -280,39 +326,7 @@ def compare_galleries_image(image, threshold=DEFAULT_THRESHOLD, mode="both"):
         }
 
     # Keep the existing largest-face behavior.
-    face = max(
-        faces,
-        key=lambda f: (f.bbox[2] - f.bbox[0])
-        * (f.bbox[3] - f.bbox[1]),
-    )
-
-    embedding = np.asarray(face.embedding, dtype=np.float32)
-    norm = np.linalg.norm(embedding)
-
-    if not np.isfinite(norm) or norm == 0:
-        raise ValueError("Could not create a valid face embedding.")
-
-    embedding = embedding / norm
-
-    gallery_embeddings = []
-    gallery_labels = []
-    gallery_sources = []
-    gallery_ids = []
-
-    if mode in {"registered", "both"}:
-        reg_embeddings, reg_labels, reg_ids = load_registered_gallery()
-        if len(reg_embeddings):
-            gallery_embeddings.append(reg_embeddings)
-            gallery_labels.extend(reg_labels.tolist())
-            gallery_sources.extend(["registered"] * len(reg_labels))
-            gallery_ids.extend(reg_ids.tolist())
-
-    if mode in {"lfw", "both"}:
-        if len(_gallery_embeddings):
-            gallery_embeddings.append(_gallery_embeddings)
-            gallery_labels.extend(_gallery_labels.tolist())
-            gallery_sources.extend(["lfw"] * len(_gallery_labels))
-            gallery_ids.extend([None] * len(_gallery_labels))
+    face = _largest_face(faces)
 
     common = {
         "mode": mode,
@@ -322,7 +336,48 @@ def compare_galleries_image(image, threshold=DEFAULT_THRESHOLD, mode="both"):
         "bbox": [round(float(v), 2) for v in face.bbox],
     }
 
-    if not gallery_embeddings:
+    if enforce_quality:
+        problem = assess_quality(image, face)
+        if problem:
+            return {
+                **common,
+                "status": "poor_quality",
+                "identity": None,
+                "source": None,
+                "registered_id": None,
+                "similarity": None,
+                "candidates": [],
+                "quality": problem,
+                "message": problem["message"],
+            }
+
+    embedding = _unit_embedding(face)
+
+    # Top matches from each selected gallery, then the best five overall.
+    pool = []
+    registered_hits = []
+
+    if mode in {"registered", "both"}:
+        registered_hits = gallery.search(embedding, 5)
+        for hit in registered_hits:
+            pool.append({
+                "identity": hit["name"],
+                "source": "registered",
+                "registered_id": hit["id"],
+                "score": hit["similarity"],
+            })
+
+    if mode in {"lfw", "both"} and len(_gallery_embeddings):
+        lfw_scores = _gallery_embeddings @ embedding
+        for index in np.argsort(lfw_scores)[::-1][:5]:
+            pool.append({
+                "identity": str(_gallery_labels[index]),
+                "source": "lfw",
+                "registered_id": None,
+                "score": float(lfw_scores[index]),
+            })
+
+    if not pool:
         return {
             **common,
             "status": "unknown",
@@ -334,22 +389,29 @@ def compare_galleries_image(image, threshold=DEFAULT_THRESHOLD, mode="both"):
             "message": "The selected gallery contains no usable embeddings.",
         }
 
-    all_embeddings = np.vstack(gallery_embeddings)
-    scores = all_embeddings @ embedding
-    ranked_indices = np.argsort(scores)[::-1][:5]
+    pool.sort(key=lambda item: item["score"], reverse=True)
 
     candidates = []
-    for index in ranked_indices:
+    for item in pool[:5]:
         candidates.append({
-            "identity": str(gallery_labels[index]),
-            "source": gallery_sources[index],
-            "registered_id": gallery_ids[index],
-            "similarity": round(float(scores[index]), 4),
-            "accepted": bool(scores[index] >= threshold),
+            "identity": item["identity"],
+            "source": item["source"],
+            "registered_id": item["registered_id"],
+            "similarity": round(item["score"], 4),
+            "accepted": bool(item["score"] >= threshold),
         })
 
     best = candidates[0]
     matched = best["similarity"] >= threshold
+
+    # Two registered people almost equally close: refuse rather than guess.
+    ambiguous = (
+        matched
+        and best["source"] == "registered"
+        and _is_ambiguous(registered_hits, threshold)
+    )
+    if ambiguous:
+        matched = False
 
     return {
         **common,
@@ -363,8 +425,11 @@ def compare_galleries_image(image, threshold=DEFAULT_THRESHOLD, mode="both"):
         ),
         "similarity": best["similarity"],
         "candidates": candidates,
+        **({"reason": "ambiguous"} if ambiguous else {}),
         "message": (
-            "A candidate passed the selected threshold."
+            AMBIGUOUS_MESSAGE
+            if ambiguous
+            else "A candidate passed the selected threshold."
             if matched
             else "No candidate passed the selected threshold."
         ),
