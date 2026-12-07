@@ -50,6 +50,17 @@ PULL_DAYS = int(_get("FACIALIQ_PULL_DAYS", "35"))
 BRANCH = _get("FACIALIQ_BRANCH")[:200]
 COMPUTER_ADDRESS = _get("FACIALIQ_COMPUTER_ADDRESS")[:300]
 
+# Each person belongs to the branch where they were registered (their home
+# branch). A branch holds at most this many registered people.
+BRANCH_CAPACITY = max(1, int(_get("FACIALIQ_BRANCH_CAPACITY", "2000")))
+# People from other branches who were recognised here (asked from the cloud)
+# are kept in a small visitor folder; the least recently seen is removed when full.
+VISITOR_CAPACITY = max(1, int(_get("FACIALIQ_VISITOR_CAPACITY", "500")))
+# 1 = download everyone of the site instead of only this branch's people.
+DOWNLOAD_ALL = _get("FACIALIQ_DOWNLOAD_ALL", "0") == "1"
+# 0 = never ask the cloud about an unknown face.
+CLOUD_LOOKUP = _get("FACIALIQ_CLOUD_LOOKUP", "1") != "0"
+
 # Optional override of where the SQLite file lives (used by tests).
 DB_FILE_OVERRIDE = _get("FACIALIQ_DB_FILE")
 

@@ -49,10 +49,20 @@ def _build():
             """
         ).fetchall()
 
+    with get_connection() as connection:
+        home_ids = {r["id"] for r in rows}
+        visitor_rows = [
+            r for r in connection.execute(
+                "SELECT person_id AS id, name, embedding, extra_embeddings FROM visitors ORDER BY person_id"
+            ).fetchall()
+            if r["id"] not in home_ids
+        ]
+
     ids, names, vectors = [], [], []
     people = 0
     most = 1
-    for row in rows:
+    for row in list(rows) + visitor_rows:
+        is_visitor = row["id"] not in home_ids
         try:
             own = [blob_to_vector(row["embedding"])]
             if settings.USE_ALL_PHOTOS and row["extra_embeddings"]:
@@ -71,7 +81,8 @@ def _build():
             vectors.append(vector)
             added += 1
         if added:
-            people += 1
+            if not is_visitor:
+                people += 1
             most = max(most, added)
 
     matrix = np.stack(vectors) if vectors else None

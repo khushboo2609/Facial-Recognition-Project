@@ -59,6 +59,8 @@ _IDENTITY_COLUMNS = {
     # Optional details typed at registration (plain text).
     "address": "TEXT",
     "remarks": "TEXT",
+    # The branch this person belongs to (where they were registered).
+    "home_branch": "TEXT",
     # Short whole number shown to people (1, 2, 3 ...). Unique per site; the
     # cloud fixes a clash between two computers when they sync.
     "person_number": "INTEGER",
@@ -126,6 +128,41 @@ def _create_tables(connection):
 
     connection.execute(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+
+    # People of other branches recognised here (via the cloud). A local copy
+    # only: never uploaded, never counted as registered, limited in size.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS visitors (
+            person_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            person_number INTEGER,
+            home_branch TEXT,
+            embedding BLOB NOT NULL,
+            extra_embeddings BLOB,
+            address TEXT,
+            remarks TEXT,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            hits INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_visitors_last ON visitors (last_seen)"
+    )
+    # Names of visitors ever seen here (no face data, never limited), so the
+    # attendance history still shows who a removed visitor was and where they belong.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS visitor_names (
+            person_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            person_number INTEGER,
+            home_branch TEXT
+        )
+        """
     )
 
     # Times a registered person's face was recognised but judged fake.
@@ -295,6 +332,41 @@ def _migrate_old_attendance(connection, device_id):
     return added
 
 
+def current_branch():
+    """This computer's branch: what was typed on the Overview page, else facialiq.env."""
+    with get_connection() as connection:
+        value = get_meta(connection, "computer_branch")
+    return " ".join((settings.BRANCH if value is None else value).split())
+
+
+def backfill_home_branch(branch=None):
+    """People registered on this computer before home branches existed get this
+    computer's branch (and are uploaded once so the cloud learns it)."""
+    branch = current_branch() if branch is None else branch
+    if not branch:
+        return 0
+    with get_connection() as connection:
+        return connection.execute(
+            "UPDATE identities SET home_branch = ?, dirty = 1 "
+            "WHERE (home_branch IS NULL OR home_branch = '') AND deleted = 0 AND origin_device = ?",
+            (branch, get_device_id()),
+        ).rowcount
+
+
+def visitor_count():
+    with get_connection() as connection:
+        return connection.execute("SELECT COUNT(*) FROM visitors").fetchone()[0]
+
+
+def branch_count(branch):
+    """Registered people of a branch on this computer (any capitalisation)."""
+    with get_connection() as connection:
+        return connection.execute(
+            "SELECT COUNT(*) FROM identities WHERE deleted = 0 AND lower(COALESCE(home_branch, '')) = lower(?)",
+            (branch,),
+        ).fetchone()[0]
+
+
 def _assign_missing_numbers(connection):
     """Give every person without a number the next free one (oldest first).
 
@@ -338,6 +410,10 @@ def initialize_database():
         numbered = _assign_missing_numbers(connection)
         if numbered:
             logger.info("Gave a person number to %s existing people", numbered)
+
+    homed = backfill_home_branch()
+    if homed:
+        logger.info("Set the home branch of %s existing people", homed)
 
     if moved or added:
         logger.info(
@@ -413,7 +489,8 @@ def list_database_identities():
             """
             SELECT id, name, image_path, embedding_path, created_at, person_number,
                    CASE WHEN extra_embeddings IS NULL THEN 1 ELSE length(extra_embeddings) / 2048 END AS photos,
-                   COALESCE(address, '') AS address, COALESCE(remarks, '') AS remarks
+                   COALESCE(address, '') AS address, COALESCE(remarks, '') AS remarks,
+                   COALESCE(home_branch, '') AS home_branch
             FROM identities
             WHERE deleted = 0
             ORDER BY person_number, created_at, id

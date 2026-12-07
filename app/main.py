@@ -1,7 +1,7 @@
 
 import logging
 from contextlib import asynccontextmanager
-from app.database import initialize_database
+from app.database import branch_count, initialize_database, visitor_count
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
@@ -131,6 +131,11 @@ def health():
         "provider": "CPUExecutionProvider",
         "gallery_size": resources["gallery_size"],
         "registered_count": gallery.size(),
+        "home_branch": sync.computer_info()[0],
+        "branch_people": branch_count(sync.computer_info()[0]) if sync.computer_info()[0] else None,
+        "branch_capacity": settings.BRANCH_CAPACITY,
+        "visitors": visitor_count(),
+        "visitor_capacity": settings.VISITOR_CAPACITY,
         "indexed_vectors": gallery.vector_count(),
         "vector_index": gallery.index_kind(),
         "site_id": sync.settings.SITE_ID,
@@ -435,6 +440,12 @@ def sync_cloud_stats():
 def sync_cloud_attendance(day: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$")):
     """Attendance of the whole site for one day, merged from all computers (from the cloud)."""
     return sync.cloud_attendance(day)
+
+
+@app.get("/sync/verify", tags=["Sync"])
+def sync_verify():
+    """Check, with evidence, that the cloud holds this computer's people and can identify them."""
+    return sync.verify_cloud()
 
 
 @app.post("/sync/now", tags=["Sync"])

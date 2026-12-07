@@ -817,6 +817,7 @@ function App() {
     { id: "security", icon: "⚠", label: "Spoof attempts" },
     { id: "people", icon: "♙", label: "Registered people" },
     { id: "history", icon: "◷", label: "Recent activity" },
+    { id: "system", icon: "⚙", label: "System & cloud" },
   ];
 
   const resultStatus = recognitionResult?.status;
@@ -827,6 +828,8 @@ function App() {
   // ---- Cloud sync status ----------------------------------------------------
   const [syncStatus, setSyncStatus] = useState(null);
   const [syncBusy, setSyncBusy] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyResult, setVerifyResult] = useState(null);
   const [cloudStats, setCloudStats] = useState(null);
   const [editingPlace, setEditingPlace] = useState(false);
   const [editBranch, setEditBranch] = useState("");
@@ -900,6 +903,17 @@ function App() {
       setError(err.message);
     } finally {
       setSyncBusy(false);
+    }
+  }
+
+  async function runVerify() {
+    setVerifyBusy(true);
+    try {
+      setVerifyResult(await request("/sync/verify"));
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setVerifyBusy(false);
     }
   }
 
@@ -1099,16 +1113,56 @@ function App() {
                 </div>
 
                 <div className="panel system-panel">
-                  <div className="panel-heading"><div><div className="eyebrow">SYSTEM</div><h2>Engine status</h2></div><span className={`pill ${backend}`}>{backend}</span></div>
+                  <div className="panel-heading"><div><div className="eyebrow">SYSTEM</div><h2>Status</h2></div><span className={`pill ${backend}`}>{backend}</span></div>
+                  <div className="system-row"><span>Registered people</span><strong>{health?.registered_count ?? "—"}</strong></div>
+                  {health?.home_branch ? <div className="system-row"><span>Branch: {health.home_branch}</span><strong>{health.branch_people ?? 0} / {health.branch_capacity}</strong></div> : null}
+                  <div className="system-row"><span>Cloud sync</span><strong>{syncText}</strong></div>
+                  <div className="system-row"><span>Waiting to upload</span><strong>{waiting === 0 ? "Nothing" : `${waiting} items`}</strong></div>
+                  <button className="secondary-button full-button" onClick={() => goTo("system")}>System details →</button>
+                </div>
+              </section>
+
+              <section className="panel activity-panel">
+                <div className="panel-heading">
+                  <div><div className="eyebrow">LATEST</div><h2>Recent recognition</h2></div>
+                  <button className="text-button" onClick={() => goTo("history")}>View activity →</button>
+                </div>
+                {history.length === 0 ? (
+                  <div className="empty-state compact-empty"><div className="empty-icon">◷</div><strong>No recognition checks yet</strong><span>Your latest checks will appear here.</span></div>
+                ) : (
+                  <div className="table-wrap"><table><thead><tr><th>Image</th><th>Result</th><th>Similarity</th><th>Time</th></tr></thead><tbody>
+                    {history.slice(0, 5).map((item) => <tr key={item.id}><td>{item.filename}</td><td>{item.data.identity || item.data.status || "Complete"}</td><td>{typeof item.data.similarity === "number" ? item.data.similarity.toFixed(4) : "—"}</td><td>{item.time}</td></tr>)}
+                  </tbody></table></div>
+                )}
+              </section>
+            </>
+          )}
+
+          {page === "system" && (
+            <>
+              <section className="page-heading">
+                <div>
+                  <div className="eyebrow">YOUR WORKSPACE</div>
+                  <h1>System, local &amp; cloud</h1>
+                  <p>Three parts, kept apart: the recognition engine, the data on this computer, and the cloud connection.</p>
+                </div>
+              </section>
+              <section className="system-page">
+                <div className="panel system-panel">
+                  <div className="panel-heading"><div><div className="eyebrow">SYSTEM</div><h2>Recognition engine</h2></div><span className={`pill ${backend}`}>{backend}</span></div>
                   <div className="system-row"><span>API endpoint</span><strong>127.0.0.1:8000</strong></div>
                   <div className="system-row"><span>Recognition model</span><strong>{health?.model || "buffalo_l"}</strong></div>
                   <div className="system-row"><span>Execution provider</span><strong>{health?.provider || "CPU"}</strong></div>
                   <div className="system-row"><span>Dataset gallery</span><strong>{health?.gallery_size ?? "—"}</strong></div>
-                  <div className="system-row"><span>Registered people (this site)</span><strong>{health?.registered_count ?? "—"}</strong></div>
                   <div className="system-row"><span>Search index</span><strong>{health?.vector_index || "—"}</strong></div>
-                  <div className="system-row"><span>Site</span><strong>{health?.site_id || "—"}</strong></div>
-                  <div className="system-row"><span>Cloud sync</span><strong>{syncText}</strong></div>
-                  {syncStatus?.configured && (
+                  <button className="secondary-button full-button" onClick={checkBackend}>↻ Refresh status</button>
+                </div>
+                <div className="panel system-panel">
+                  <div className="panel-heading"><div><div className="eyebrow">LOCAL</div><h2>This computer</h2></div></div>
+                  <div className="system-row"><span>Registered people (this site)</span><strong>{health?.registered_count ?? "—"}</strong></div>
+                  {health?.home_branch ? <div className="system-row"><span>Branch: {health.home_branch}</span><strong>{health.branch_people ?? 0} / {health.branch_capacity}</strong></div> : null}
+                  <div className="system-row"><span>Visitors kept here</span><strong>{health?.visitors ?? "—"} / {health?.visitor_capacity ?? "—"}</strong></div>
+                  {syncStatus && (
                     <>
                       {editingPlace ? (
                         <div className="place-edit">
@@ -1128,6 +1182,16 @@ function App() {
                           <button type="button" className="secondary-button full-button" onClick={startEditPlace}>✎ Edit branch and address</button>
                         </>
                       )}
+                    </>
+                  )}
+                </div>
+                <div className="panel system-panel">
+                  <div className="panel-heading"><div><div className="eyebrow">CLOUD</div><h2>Cloud connection</h2></div></div>
+                  <div className="system-row"><span>Cloud sync</span><strong>{syncText}</strong></div>
+                  <div className="system-row"><span>Site</span><strong>{health?.site_id || "—"}</strong></div>
+                  {!syncStatus?.configured && <div className="system-row"><span>Status</span><strong>Cloud sync is not set up on this computer</strong></div>}
+                  {syncStatus?.configured && (
+                    <>
                       <div className="system-row"><span>Waiting to upload</span><strong>{waiting === 0 ? "Nothing" : `${syncStatus.pending_sightings} sightings · ${syncStatus.pending_people} people`}</strong></div>
                       <div className="system-row"><span>People in the cloud</span><strong>{!cloudStats ? "—" : !cloudStats.available ? (cloudStats.reason === "update_cloud" ? "Update the cloud service to see this" : cloudStats.reason === "offline" ? "Cloud not reachable" : "Not available") : `${cloudStats.cloud_people}${cloudStats.people_match ? " ✓ same as this computer" : ` (this computer: ${cloudStats.local_people})`}`}</strong></div>
                       {cloudStats?.available && cloudStats.cloud_people_seen_today != null && <div className="system-row"><span>People seen today (all computers)</span><strong>{cloudStats.cloud_people_seen_today}</strong></div>}
@@ -1141,24 +1205,21 @@ function App() {
                       {syncStatus.clock_warning && <div className="system-row"><span>Clock</span><strong>This computer's clock is off by {Math.round(syncStatus.clock_skew_seconds / 60)} min. Fix it so times are right.</strong></div>}
                       {syncStatus.conflicts > 0 && <div className="system-row"><span>Conflicts</span><strong>{syncStatus.conflicts} people need a look</strong></div>}
                       <button className="secondary-button full-button" onClick={syncNow} disabled={syncBusy}>{syncBusy ? "Syncing…" : "⇅ Sync now"}</button>
+                      <button className="secondary-button full-button" onClick={runVerify} disabled={verifyBusy}>{verifyBusy ? "Checking…" : "✓ Run cloud check"}</button>
+                      {verifyResult && (
+                        <div className="verify-box">
+                          <div className={`verify-summary ${verifyResult.ok ? "good" : "bad"}`}>{verifyResult.ok ? "Everything required is working" : "Something needs attention"}</div>
+                          {verifyResult.checks.map((c) => (
+                            <div className="verify-row" key={c.name}>
+                              <span className={`verify-mark ${c.ok ? "good" : c.required ? "bad" : "info"}`}>{c.ok ? "✓" : c.required ? "✗" : "i"}</span>
+                              <div><strong>{c.name}</strong><span>{c.detail}</span></div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </>
                   )}
-                  <button className="secondary-button full-button" onClick={checkBackend}>↻ Refresh status</button>
                 </div>
-              </section>
-
-              <section className="panel activity-panel">
-                <div className="panel-heading">
-                  <div><div className="eyebrow">LATEST</div><h2>Recent recognition</h2></div>
-                  <button className="text-button" onClick={() => goTo("history")}>View activity →</button>
-                </div>
-                {history.length === 0 ? (
-                  <div className="empty-state compact-empty"><div className="empty-icon">◷</div><strong>No recognition checks yet</strong><span>Your latest checks will appear here.</span></div>
-                ) : (
-                  <div className="table-wrap"><table><thead><tr><th>Image</th><th>Result</th><th>Similarity</th><th>Time</th></tr></thead><tbody>
-                    {history.slice(0, 5).map((item) => <tr key={item.id}><td>{item.filename}</td><td>{item.data.identity || item.data.status || "Complete"}</td><td>{typeof item.data.similarity === "number" ? item.data.similarity.toFixed(4) : "—"}</td><td>{item.time}</td></tr>)}
-                  </tbody></table></div>
-                )}
               </section>
             </>
           )}
@@ -1553,7 +1614,7 @@ function App() {
                     {attendance.present.map((row) => (
                       <tr key={row.person_id}>
                         <td><strong>{row.number ?? "—"}</strong></td>
-                        <td><div className="person-cell"><span className="person-avatar">{(row.name || "?").charAt(0).toUpperCase()}</span><strong>{row.name}</strong></div></td>
+                        <td><div className="person-cell"><span className="person-avatar">{(row.name || "?").charAt(0).toUpperCase()}</span><strong>{row.name}</strong>{row.visitor && <span className="visitor-chip" title={row.home_branch ? `Home branch: ${row.home_branch}` : "From another branch"}>Visitor{row.home_branch ? ` · ${row.home_branch}` : ""}</span>}</div></td>
                         <td>{row.address || "—"}</td>
                         <td>{timeOf(row.first_seen)}</td>
                         <td>{timeOf(row.last_seen)}</td>

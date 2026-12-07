@@ -9,6 +9,8 @@ import numpy as np
 
 from app import settings
 from app.database import (
+    branch_count,
+    current_branch,
     get_connection,
     get_device_id,
     list_database_identities,
@@ -65,6 +67,7 @@ def list_registered():
             "name": item["name"],
             "address": item["address"],
             "remarks": item["remarks"],
+            "home_branch": item["home_branch"],
         }
         for item in list_database_identities()
     ]
@@ -77,6 +80,10 @@ def get_remarks(person_id):
             "SELECT remarks, person_number FROM identities WHERE id = ? AND deleted = 0",
             (person_id,),
         ).fetchone()
+        if row is None:  # a person of another branch kept in the visitor folder
+            row = connection.execute(
+                "SELECT remarks, person_number FROM visitors WHERE person_id = ?", (person_id,)
+            ).fetchone()
     if row is None:
         return {"remarks": "", "number": None}
     return {"remarks": row["remarks"] or "", "number": row["person_number"]}
@@ -133,6 +140,13 @@ def create_identity(name, embedding, image=None, address="", remarks="", extras=
     clean_address = _clean_text(address, "Address")
     clean_remarks = _clean_text(remarks, "Remarks")
 
+    home_branch = current_branch()
+    if home_branch and branch_count(home_branch) >= settings.BRANCH_CAPACITY:
+        raise ValueError(
+            f"The {home_branch} branch already has {settings.BRANCH_CAPACITY} registered people, "
+            "which is its limit. Remove someone first."
+        )
+
     embedding = np.asarray(embedding, dtype=np.float32).reshape(-1)
     norm = np.linalg.norm(embedding)
     if embedding.shape != (512,) or not np.isfinite(norm) or norm == 0:
@@ -181,15 +195,15 @@ def create_identity(name, embedding, image=None, address="", remarks="", extras=
                 INSERT INTO identities (
                     id, name, image_path, embedding_path, created_at,
                     embedding, site_id, updated_at, deleted, dirty, origin_device,
-                    address, remarks, person_number, extra_embeddings
+                    address, remarks, person_number, extra_embeddings, home_branch
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?,
-                        (SELECT COALESCE(MAX(person_number), 0) + 1 FROM identities), ?)
+                        (SELECT COALESCE(MAX(person_number), 0) + 1 FROM identities), ?, ?)
                 """,
                 (
                     person_id, clean_name, image_path, embedding_path, now,
                     vector_to_blob(embedding), settings.SITE_ID, now, device_id,
-                    clean_address, clean_remarks, extra_blob,
+                    clean_address, clean_remarks, extra_blob, home_branch or None,
                 ),
             )
     except Exception:

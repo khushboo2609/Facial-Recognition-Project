@@ -175,6 +175,17 @@ def _is_ambiguous(hits, threshold):
 AMBIGUOUS_MESSAGE = "Two registered people look very alike. Try again, closer and facing the camera."
 
 
+def _cloud_visitor(embedding, threshold):
+    """An unknown face: ask the cloud (other branches). A match becomes a visitor here."""
+    try:
+        from app.services import sync  # imported late: sync imports this package too
+
+        return sync.identify_in_cloud(embedding, threshold)
+    except Exception:  # noqa: BLE001 - recognition must never fail because of the cloud
+        logger.debug("Cloud lookup failed", exc_info=True)
+        return None
+
+
 def match_registered(embedding):
     """Best registered match for a normalised embedding.
 
@@ -233,6 +244,14 @@ def recognize_image(image, threshold=DEFAULT_THRESHOLD):
     ambiguous = _is_ambiguous(hits, threshold)
     matched = best_similarity >= threshold and not ambiguous
 
+    visitor = None
+    if not matched and not ambiguous:
+        visitor = _cloud_visitor(embedding, threshold)
+        if visitor:
+            hits = [{"id": visitor["id"], "name": visitor["name"], "similarity": visitor["similarity"]}]
+            best_similarity = visitor["similarity"]
+            matched = True
+
     result = {
         **common,
         "status": "recognized" if matched else "unknown",
@@ -240,6 +259,7 @@ def recognize_image(image, threshold=DEFAULT_THRESHOLD):
         "source": "registered" if matched else None,
         "registered_id": hits[0]["id"] if matched else None,
         "similarity": round(best_similarity, 4),
+        **({"visitor": True, "home_branch": visitor["home_branch"]} if visitor else {}),
     }
     if ambiguous:
         result["reason"] = "ambiguous"
@@ -413,7 +433,19 @@ def compare_galleries_image(
     if ambiguous:
         matched = False
 
+    visitor = None
+    if not matched and not ambiguous and mode in {"registered", "both"}:
+        visitor = _cloud_visitor(embedding, threshold)
+        if visitor:
+            best = {
+                "identity": visitor["name"], "source": "registered", "registered_id": visitor["id"],
+                "similarity": round(visitor["similarity"], 4), "accepted": True,
+            }
+            candidates.insert(0, best)
+            matched = True
+
     return {
+        **({"visitor": True, "home_branch": visitor["home_branch"]} if visitor else {}),
         **common,
         "status": "recognized" if matched else "unknown",
         "identity": best["identity"] if matched else None,

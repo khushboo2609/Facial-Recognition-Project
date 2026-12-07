@@ -1,0 +1,33 @@
+# Start:  docker compose up -d
+# First put two secrets in a file named .env next to this one:
+#   POSTGRES_PASSWORD=<long random text>
+#   ADMIN_TOKEN=<another long random text>
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: facialiq
+      POSTGRES_USER: facialiq
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U facialiq -d facialiq"]
+      interval: 5s
+      retries: 20
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://facialiq:${POSTGRES_PASSWORD}@db:5432/facialiq
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+    ports:
+      - "8080:8080"   # put an HTTPS reverse proxy (Caddy / nginx) in front of this
+
+volumes:
+  dbdata:

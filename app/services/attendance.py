@@ -111,7 +111,8 @@ def _details(connection, person_ids):
         marks = ",".join("?" * len(chunk))
         for row in connection.execute(
             f"SELECT id, name, person_number, COALESCE(address, '') AS address, "
-            f"COALESCE(remarks, '') AS remarks FROM identities WHERE id IN ({marks})",
+            f"COALESCE(remarks, '') AS remarks, COALESCE(home_branch, '') AS home_branch "
+            f"FROM identities WHERE id IN ({marks})",
             chunk,
         ):
             details[row["id"]] = {
@@ -119,7 +120,39 @@ def _details(connection, person_ids):
                 "number": row["person_number"],
                 "address": row["address"],
                 "remarks": row["remarks"],
+                "home_branch": row["home_branch"],
+                "visitor": False,
             }
+        # People of other branches kept in the visitor folder, or only known by id.
+        missing = [p for p in chunk if p not in details]
+        if missing:
+            vmarks = ",".join("?" * len(missing))
+            for row in connection.execute(
+                f"SELECT person_id, name, person_number, COALESCE(address, '') AS address, "
+                f"COALESCE(remarks, '') AS remarks, COALESCE(home_branch, '') AS home_branch "
+                f"FROM visitors WHERE person_id IN ({vmarks})",
+                missing,
+            ):
+                details[row["person_id"]] = {
+                    "name": row["name"], "number": row["person_number"], "address": row["address"],
+                    "remarks": row["remarks"], "home_branch": row["home_branch"], "visitor": True,
+                }
+            gone = [p for p in missing if p not in details]
+            if gone:
+                gmarks = ",".join("?" * len(gone))
+                for row in connection.execute(
+                    f"SELECT person_id, name, person_number, COALESCE(home_branch, '') AS home_branch "
+                    f"FROM visitor_names WHERE person_id IN ({gmarks})",
+                    gone,
+                ):  # a visitor that was removed from the visitor folder
+                    details[row["person_id"]] = {
+                        "name": row["name"], "number": row["person_number"], "address": "",
+                        "remarks": "", "home_branch": row["home_branch"], "visitor": True,
+                    }
+            for pid in missing:
+                if pid not in details:  # never downloaded here
+                    details[pid] = {"name": pid.rsplit("_", 1)[0] or pid, "number": None, "address": "",
+                                    "remarks": "", "home_branch": "", "visitor": True}
     return details
 
 
@@ -134,6 +167,8 @@ def _row_to_dict(row, detail):
         "name": detail.get("name") or row["person_id"],
         "address": detail.get("address", ""),
         "remarks": detail.get("remarks", ""),
+        "home_branch": detail.get("home_branch", ""),
+        "visitor": bool(detail.get("visitor", False)),
         "first_seen": first,
         "last_seen": last,
         "visits": row["visits"],
@@ -163,8 +198,22 @@ def log_sighting(person_id, now=None, similarity=None):
             (person_id,),
         ).fetchone()
 
+        visitor = False
+        if person is None:
+            person = connection.execute(
+                "SELECT person_id AS id, name, person_number, COALESCE(address, '') AS address, "
+                "COALESCE(remarks, '') AS remarks, COALESCE(home_branch, '') AS home_branch "
+                "FROM visitors WHERE person_id = ?",
+                (person_id,),
+            ).fetchone()
+            visitor = True
         if person is None:
             raise KeyError("Registered identity not found.")
+        if visitor:
+            connection.execute(
+                "UPDATE visitors SET last_seen = ?, hits = hits + 1 WHERE person_id = ?",
+                (settings.iso_utc(moment), person["id"]),
+            )
 
         had_earlier = connection.execute(
             "SELECT 1 FROM sightings WHERE person_id = ? AND seen_at >= ? AND seen_at < ? LIMIT 1",
@@ -207,6 +256,8 @@ def log_sighting(person_id, now=None, similarity=None):
             "number": person["person_number"],
             "address": person["address"],
             "remarks": person["remarks"],
+            "visitor": visitor,
+            "home_branch": person["home_branch"] if visitor else "",
         },
     )
     return {
@@ -219,6 +270,8 @@ def log_sighting(person_id, now=None, similarity=None):
         "last_seen": summary["last_seen"],
         "visits": summary["visits"],
         "duration": summary["duration"],
+        "visitor": visitor,
+        "home_branch": summary["home_branch"],
     }
 
 

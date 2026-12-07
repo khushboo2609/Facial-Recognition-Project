@@ -420,3 +420,26 @@ td code { font-size: 10px; }
 .place-edit { display: grid; gap: 6px; margin: 8px 0 12px; }
 .place-edit label { font-weight: 600; font-size: 0.88rem; }
 .place-buttons { display: flex; gap: 8px; margin-top: 6px; }
+
+.visitor-chip{margin-left:8px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:rgba(124,92,255,.14);color:#6a4be0;white-space:nowrap}
+
+.system-page { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 20px; align-items: start; }
+.system-page .system-row strong { overflow-wrap: anywhere; text-align: right; }
+@media (max-width: 520px) { .system-page { grid-template-columns: 1fr; } }
+.system-page .full-button { margin: 10px 0 6px; }
+.system-page > :nth-child(3) { grid-column: 1 / -1; }
+
+/* The sidebar scrolls when the window is not tall enough to show every item. */
+.sidebar { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: thin; }
+.sidebar > * { flex-shrink: 0; }
+.sidebar::-webkit-scrollbar { width: 6px; }
+.sidebar::-webkit-scrollbar-thumb { background: #d4d6e2; border-radius: 6px; }
+@media (max-height: 760px) { .brand { padding-bottom: 20px; } .sidebar-footer { margin-top: 10px; } }
+
+.verify-box { margin-top: 14px; border: 1px solid var(--border); border-radius: 12px; padding: 6px 14px 10px; background: #fbfbfe; }
+.verify-summary { font-weight: 700; padding: 10px 0 8px; }
+.verify-summary.good { color: #12805c; } .verify-summary.bad { color: #b42318; }
+.verify-row { display: flex; gap: 12px; padding: 9px 0; border-top: 1px solid var(--border); align-items: flex-start; }
+.verify-row strong { display: block; font-size: 13px; } .verify-row span:not(.verify-mark) { display: block; color: #6b6e85; font-size: 12.5px; margin-top: 2px; overflow-wrap: anywhere; }
+.verify-mark { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 800; color: #fff; }
+.verify-mark.good { background: #12a06f; } .verify-mark.bad { background: #d92d20; } .verify-mark.info { background: #98a2b3; }

@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FacialIQ Cloud</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1b2330;--mute:#667085;--line:#e3e7ee;--acc:#2f5bea;--ok:#12805c;--warn:#b54708;--bad:#b42318;--chip:#eef2ff}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1420;--card:#171e2d;--ink:#e8ecf4;--mute:#97a3b8;--line:#27324a;--acc:#7a9bff;--ok:#4cc79a;--warn:#f0a35c;--bad:#ff8c82;--chip:#222c47}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 20px;background:var(--card);border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0}main{max-width:1100px;margin:0 auto;padding:16px}
+nav{display:flex;gap:6px;flex-wrap:wrap}button,select,input{font:inherit;color:inherit}
+nav button{border:1px solid var(--line);background:var(--card);padding:7px 14px;border-radius:8px;cursor:pointer}
+nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.stat b{display:block;font-size:26px}.stat span{color:var(--mute);font-size:13px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute)}.wrap{overflow-x:auto}
+.chip{display:inline-block;background:var(--chip);border-radius:99px;padding:2px 10px;font-size:12px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.mute{color:var(--mute)}
+.bar{height:8px;background:var(--line);border-radius:99px;overflow:hidden;min-width:120px}.bar i{display:block;height:100%;background:var(--acc)}
+.bar.full i{background:var(--bad)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+input,select{padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.primary{background:var(--acc);color:#fff;border:0;padding:8px 16px;border-radius:8px;cursor:pointer}
+#login{max-width:380px;margin:12vh auto}#msg{color:var(--bad);min-height:1.2em}
+</style>
+</head>
+<body>
+<div id="login" class="card">
+  <h1>FacialIQ Cloud dashboard</h1>
+  <p class="mute">Enter the admin token of this cloud. It stays in this browser tab only.</p>
+  <div class="row"><input id="tok" type="password" placeholder="Admin token" autocomplete="off" style="flex:1"><button class="primary" id="go">Open</button></div>
+  <div id="msg"></div>
+</div>
+<div id="app" hidden>
+<header>
+  <h1>FacialIQ Cloud <span class="chip" id="edition"></span></h1>
+  <div class="row" style="margin:0"><select id="site"></select><span class="mute" id="stamp"></span><button id="out">Sign out</button></div>
+</header>
+<main>
+  <nav id="tabs"></nav><div style="height:12px"></div>
+  <div id="view"></div>
+</main>
+</div>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+let token = ""; try { token = sessionStorage.getItem("fiq_admin") || ""; } catch (e) {}
+let tab = "overview", site = "", timer = null, data = null;
+
+function h(tag, attrs, ...kids) {            // everything is set with textContent: names can never run as HTML
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v; else if (k === "on") for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
+    else if (v !== undefined && v !== null) e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
+  return e;
+}
+async function api(path) {
+  const r = await fetch(path, {headers: {"X-Admin-Token": token}});
+  if (r.status === 401 || r.status === 503) throw new Error("auth");
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+function when(iso) { if (!iso) return "never"; const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); }
+function ago(iso) { if (!iso) return "never"; const s = (Date.now() - new Date(iso)) / 1000; if (s < 90) return "just now"; if (s < 5400) return Math.round(s / 60) + " min ago"; if (s < 129600) return Math.round(s / 3600) + " h ago"; return Math.round(s / 86400) + " days ago"; }
+function stat(n, label, cls) { return h("div", {class: "card stat"}, h("b", {class: cls || ""}, n), h("span", {}, label)); }
+function table(head, rows) { return h("div", {class: "wrap"}, h("table", {}, h("thead", {}, h("tr", {}, head.map(x => h("th", {}, x)))), h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", {colspan: head.length, class: "mute"}, "Nothing to show yet.")))));}
+function bar(n, cap) { const p = Math.min(100, Math.round(100 * n / cap)); return h("div", {class: "bar" + (n >= cap ? " full" : "")}, h("i", {style: "width:" + p + "%"})); }
+
+const TABS = [["overview", "Overview"], ["people", "Registered people"], ["attendance", "Attendance"], ["activity", "Activity"]];
+function drawTabs() { const n = $("#tabs"); n.replaceChildren(...TABS.map(([k, t]) => h("button", {class: k === tab ? "on" : "", on: {click: () => { tab = k; render(); }}}, t))); }
+
+async function overview() {
+  const o = await api("/v1/admin/overview" + (site ? "?site_id=" + encodeURIComponent(site) : ""));
+  data = o;
+  $("#edition").textContent = o.edition + " edition";
+  const sel = $("#site"); const cur = site || (o.sites[0] && o.sites[0].id) || "";
+  if (sel.options.length !== o.sites.length) sel.replaceChildren(...o.sites.map(s => h("option", {value: s.id}, s.name + " (" + s.id + ")")));
+  site = cur; sel.value = cur;
+  return o.sites.find(s => s.id === cur) || o.sites[0];
+}
+async function viewOverview() {
+  const s = await overview(); const v = $("#view");
+  if (!s) { v.replaceChildren(h("div", {class: "card mute"}, "No site has been created in this cloud yet.")); return; }
+  v.replaceChildren(
+    h("div", {class: "grid"}, stat(s.people, "registered people"), stat(s.people_seen_today, "people seen today"), stat(s.sightings, "attendance records"),
+      stat(s.computers.filter(c => c.online).length + " / " + s.computers.filter(c => !c.revoked).length, "computers online"),
+      stat(s.open_duplicates, "possible duplicates", s.open_duplicates ? "warn" : ""), stat(s.conflicts, "conflicts", s.conflicts ? "bad" : "")),
+    h("div", {class: "card"}, h("h3", {style: "margin-top:0"}, "Branches (limit " + data.branch_capacity + " registered people each)"),
+      table(["Branch", "People", "Capacity used"], s.branches.map(b => h("tr", {}, h("td", {}, b.name), h("td", {}, b.people + " / " + b.capacity), h("td", {}, bar(b.people, b.capacity)))).concat(
+        s.unassigned ? [h("tr", {}, h("td", {class: "mute"}, "No home branch yet"), h("td", {}, s.unassigned), h("td", {}))] : []))),
+    h("div", {class: "card"}, h("h3", {style: "margin-top:0"}, "Computers"),
+      table(["Computer", "Branch", "Address", "Last contact", "State"], s.computers.map(c => h("tr", {}, h("td", {}, c.name), h("td", {}, c.branch || "-"), h("td", {}, c.address || "-"),
+        h("td", {}, ago(c.last_seen)), h("td", {}, c.revoked ? h("span", {class: "bad"}, "revoked") : c.online ? h("span", {class: "ok"}, "online") : h("span", {class: "mute"}, "offline")))))));
+}
+let pq = "", pb = "", poff = 0;
+async function viewPeople() {
+  await overview(); const v = $("#view");
+  const branches = (data.sites.find(s => s.id === site) || {branches: []}).branches;
+  const r = await api("/v1/admin/people?site_id=" + encodeURIComponent(site) + "&q=" + encodeURIComponent(pq) + "&branch=" + encodeURIComponent(pb) + "&limit=100&offset=" + poff);
+  const qi = h("input", {placeholder: "Search name or number", value: pq}); const bs = h("select", {}, h("option", {value: ""}, "All branches"), branches.map(b => h("option", {value: b.name}, b.name)));
+  bs.value = pb;
+  const go = () => { pq = qi.value; pb = bs.value; poff = 0; render(); };
+  qi.addEventListener("keydown", e => { if (e.key === "Enter") go(); }); bs.addEventListener("change", go);
+  v.replaceChildren(h("div", {class: "card"},
+    h("div", {class: "row"}, qi, bs, h("button", {class: "primary", on: {click: go}}, "Search"), h("span", {class: "mute"}, r.total + " people")),
+    table(["No.", "Name", "Home branch", "Address", "Registered"], r.people.map(p => h("tr", {}, h("td", {}, p.number ?? "-"), h("td", {}, p.name), h("td", {}, p.home_branch || "-"), h("td", {}, p.address || "-"), h("td", {}, when(p.registered))))),
+    h("div", {class: "row", style: "margin-top:10px"}, h("button", {on: {click: () => { poff = Math.max(0, poff - 100); render(); }}}, "Previous"), h("button", {on: {click: () => { if (poff + 100 < r.total) { poff += 100; render(); } }}}, "Next"))));
+}
+let day = new Date().toLocaleDateString("en-CA");
+async function viewAttendance() {
+  await overview(); const v = $("#view");
+  const a = await api("/v1/admin/attendance?site_id=" + encodeURIComponent(site) + "&day=" + day);
+  const di = h("input", {type: "date", value: day}); di.addEventListener("change", () => { if (di.value) { day = di.value; render(); } });
+  v.replaceChildren(h("div", {class: "card"},
+    h("div", {class: "row"}, di, h("span", {class: "mute"}, a.present.length + " present, " + a.absent.length + " absent, " + a.registered_count + " registered")),
+    table(["No.", "Name", "Home branch", "First seen", "Last seen", "Visits", "Time", "Seen at"], a.present.map(p => h("tr", {}, h("td", {}, p.number ?? "-"),
+      h("td", {}, p.name, p.visitor ? h("span", {class: "chip", style: "margin-left:6px"}, "visitor") : null), h("td", {}, p.home_branch || "-"),
+      h("td", {}, p.first_seen.replace("T", " ")), h("td", {}, p.last_seen.replace("T", " ")), h("td", {}, p.visits), h("td", {}, p.duration),
+      h("td", {}, p.places.map(z => z.branch || z.computer).join(", ") || "-"))))),
+    h("details", {}, h("summary", {class: "mute", style: "cursor:pointer;margin-top:10px"}, "Not seen (" + a.absent.length + ")"),
+      table(["No.", "Name"], a.absent.map(p => h("tr", {}, h("td", {}, p.number ?? "-"), h("td", {}, p.name))))));
+}
+const KINDS = {person_added: "Registered", person_removed: "Removed", branch_full: "Branch full", conflict: "Conflict", lookup: "Visitor found", lookup_miss: "Unknown face", sightings: "Attendance"};
+async function viewActivity() {
+  await overview(); const v = $("#view");
+  const a = await api("/v1/admin/activity?site_id=" + encodeURIComponent(site) + "&limit=150");
+  v.replaceChildren(h("div", {class: "card"}, table(["Time", "Event", "Details", "Computer"], a.events.map(e => h("tr", {}, h("td", {}, when(e.time)),
+    h("td", {}, h("span", {class: "chip " + (e.kind === "branch_full" || e.kind === "conflict" ? "bad" : "")}, KINDS[e.kind] || e.kind)), h("td", {}, e.detail), h("td", {}, e.computer || "-"))))));
+}
+const VIEWS = {overview: viewOverview, people: viewPeople, attendance: viewAttendance, activity: viewActivity};
+async function render() {
+  drawTabs();
+  try { await VIEWS[tab](); $("#stamp").textContent = "updated " + new Date().toLocaleTimeString(); }
+  catch (e) { if (e.message === "auth") { signOut("The token was not accepted."); } else { $("#view").replaceChildren(h("div", {class: "card bad"}, "Could not load: " + e.message)); } }
+}
+function start() { $("#login").hidden = true; $("#app").hidden = false; render(); clearInterval(timer); timer = setInterval(() => { if (tab === "overview" || tab === "activity") render(); }, 15000); }
+function signOut(m) { try { sessionStorage.removeItem("fiq_admin"); } catch (e) {} token = ""; clearInterval(timer); $("#app").hidden = true; $("#login").hidden = false; $("#msg").textContent = m || ""; }
+$("#go").addEventListener("click", async () => { token = $("#tok").value.trim(); try { await api("/v1/admin/overview"); try { sessionStorage.setItem("fiq_admin", token); } catch (e) {} $("#tok").value = ""; start(); } catch (e) { $("#msg").textContent = e.message === "auth" ? "Wrong token, or ADMIN_TOKEN is not set on the cloud." : "Cannot reach the cloud."; } });
+$("#tok").addEventListener("keydown", e => { if (e.key === "Enter") $("#go").click(); });
+$("#out").addEventListener("click", () => signOut(""));
+$("#site").addEventListener("change", e => { site = e.target.value; poff = 0; render(); });
+if (token) api("/v1/admin/overview").then(start).catch(() => signOut(""));
+</script>
+</body>
+</html>
