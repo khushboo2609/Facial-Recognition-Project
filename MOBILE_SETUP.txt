@@ -1,0 +1,64 @@
+FacialIQ on a phone or tablet  (v21)
+====================================
+
+What you get
+  - The same website, laid out for small screens (menu at the bottom, big buttons).
+  - "Kiosk mode": only the camera, full screen, keeps the screen awake.
+    Good for a tablet fixed at a door.
+  - It can be put on the home screen like an app (Add to Home Screen).
+  - The phone only shows the page and sends camera pictures. The face model still runs
+    on the laptop. Nothing is installed on the phone.
+
+Why HTTPS is needed
+  Phone browsers only allow the camera on https:// pages (or localhost). So the launcher
+  serves the page over HTTPS with a self-made certificate. The browser warns about it once.
+
+STEP 1 - start it (on the laptop)
+  Double-click  START_MOBILE.bat  in the project folder.
+  The first time it installs one small package (the HTTPS helper); this needs internet.
+  Wait until it prints the box with "Phone / tablet address".
+
+STEP 2 - allow it through the Windows firewall (once)
+  If the phone cannot open the address, open PowerShell as Administrator and run:
+     New-NetFirewallRule -DisplayName "FacialIQ phone site" -Direction Inbound -Protocol TCP -LocalPort 5173 -Action Allow -Profile Private
+  The laptop must be on a network Windows calls "Private". Do not open it on public Wi-Fi.
+
+STEP 3 - open it on the phone / tablet
+  - Phone and laptop must be on the SAME Wi-Fi.
+  - Type the address from the box, for example  https://192.168.1.25:5173
+  - The browser says the connection is not private. Choose Advanced, then Continue / Proceed.
+    (Chrome Android: Advanced > Proceed.  iPhone Safari: Show Details > visit this website.)
+  - On Live camera press Start camera and allow camera access.
+
+STEP 4 - optional: kiosk
+  - Live camera page > "Kiosk mode", or open  https://<address>:5173/?kiosk=1
+  - The camera starts by itself. Tap "Exit kiosk" (top right) to go back.
+  - Android Chrome: menu > Add to Home screen / Install app. Then use the home-screen icon.
+    The "Kiosk (camera only)" shortcut appears when you long-press the icon.
+  - iPhone/iPad Safari: Share > Add to Home Screen. Full-screen button does not exist on iPhone;
+    the home-screen icon opens without the browser bars.
+
+Registering people from a phone
+  It works the same as on the laptop (upload photos or "Use webcam (5 photos)"). The front
+  camera is used. Hold the phone steady at eye level.
+
+SECURITY - please read
+  - There is no login yet. Anyone on the same Wi-Fi who opens the address can use the whole
+    site, including Register and Remove. Use only a Wi-Fi network you trust, and stop the
+    launcher (Ctrl+C) when you do not need it.
+  - The face model and all data stay on the laptop. The phone keeps nothing except the site
+    files in its browser cache. Pictures are not saved on the phone.
+  - Do not forward port 5173 on your router to the internet.
+  - If the laptop's address changes (new Wi-Fi), run START_MOBILE.bat again and use the new one.
+
+If something does not work
+  - "This site can't be reached": same Wi-Fi? Firewall rule from step 2? Laptop awake?
+  - "API offline" on the page: the backend did not start. Look at the launcher window.
+  - Camera asks no permission / says no camera: the address must start with https://
+    (a plain http:// address will not get the camera).
+  - Page looks old after an update: close the app/tab and open it again (or clear site data).
+  - Normal laptop use is unchanged: START_BACKEND.bat and START_FRONTEND.bat work as before.
+
+Not tested on real devices
+  This was tested in a desktop browser pretending to be a phone and a tablet. Please test
+  the camera on your own phone and tablet, and tell me what you see.

@@ -31,6 +31,7 @@ from app.database import (
     STORAGE_DIR,
     get_connection,
     backfill_home_branch,
+    backfill_sighting_places,
     get_device_id,
     get_meta,
     set_meta,
@@ -353,6 +354,9 @@ def apply_remote_sightings(items):
                     settings.SITE_ID,
                     settings.iso_utc(settings.parse_utc(item["seen_at"])),
                     item.get("similarity"),
+                    _clean_place(item.get("branch"), 200),
+                    _clean_place(item.get("address"), 300),
+                    _clean_place(item.get("computer"), 200),
                 )
             )
         except (KeyError, TypeError, ValueError):
@@ -363,12 +367,34 @@ def apply_remote_sightings(items):
         connection.executemany(
             """
             INSERT OR IGNORE INTO sightings
-                (id, person_id, device_id, site_id, seen_at, similarity, synced)
-            VALUES (?, ?, ?, ?, ?, ?, 1)
+                (id, person_id, device_id, site_id, seen_at, similarity, synced,
+                 place_branch, place_address, place_computer)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
             """,
             rows,
         )
         return connection.total_changes - before
+
+
+def _clean_place(value, limit):
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _fill_places(computers):
+    """Older sightings that arrived without a place get the one the cloud now reports
+    for the computer that made them."""
+    with get_connection() as connection:
+        for computer in computers or []:
+            device_id = computer.get("id")
+            branch = _clean_place(computer.get("branch"), 200)
+            address = _clean_place(computer.get("address"), 300)
+            if not device_id or not (branch or address):
+                continue
+            connection.execute(
+                "UPDATE sightings SET place_branch = ?, place_address = ?, place_computer = ? "
+                "WHERE device_id = ? AND place_branch = '' AND place_address = ''",
+                (branch, address, _clean_place(computer.get("name"), 200), device_id),
+            )
 
 
 def _pull(path, cursor_key, apply, extra=""):
@@ -452,6 +478,7 @@ def set_computer_info(branch, address):
             set_meta(connection, "cursor_sightings", 0)
     if backfill_home_branch(branch):
         _wake.set()
+    backfill_sighting_places()
     _info_sent = None
     if configured():
         try:
@@ -541,6 +568,11 @@ def cloud_stats():
     except SyncError as exc:
         reason = "update_cloud" if "(404)" in str(exc) else "error"
         return {"available": False, "reason": reason, "message": str(exc), **local}
+
+    try:
+        _fill_places(remote.get("computers"))
+    except Exception:  # noqa: BLE001 - never let this break the numbers
+        logger.exception("Could not record the places of earlier sightings")
 
     return {
         "available": True,

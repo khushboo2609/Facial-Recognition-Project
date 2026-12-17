@@ -19,7 +19,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from app import settings
-from app.database import get_connection, get_device_id
+from app.database import current_place, get_connection, get_device_id
 
 
 # Seen again after at least this many seconds counts as a new "visit".
@@ -100,6 +100,36 @@ def _aggregate(connection, start_utc, end_utc, person_id=None):
     """
     params = [start_utc, end_utc] + ([person_id] if person_id else []) + [VISIT_GAP_SECONDS]
     return connection.execute(query, params).fetchall()
+
+
+def _places(connection, start_utc, end_utc):
+    """person id -> the places (branch, address) where the person was seen in the window."""
+    found = {}
+    for row in connection.execute(
+        "SELECT person_id, place_branch, place_address, MAX(place_computer) AS computer, COUNT(*) AS n, "
+        "MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen FROM sightings "
+        "WHERE seen_at >= ? AND seen_at < ? "
+        "GROUP BY person_id, place_branch, place_address ORDER BY first_seen",
+        (start_utc, end_utc),
+    ):
+        found.setdefault(row["person_id"], []).append(
+            {
+                "branch": row["place_branch"],
+                "address": row["place_address"],
+                "computer": row["computer"] or "",
+                "count": row["n"],
+                "first_seen": settings.to_local_iso(row["first_seen"]),
+                "last_seen": settings.to_local_iso(row["last_seen"]),
+            }
+        )
+    return found
+
+
+def _place_text(places):
+    return "; ".join(
+        " ".join(part for part in (p["branch"] or "Unknown place", f"({p['address']})" if p["address"] else "") if part)
+        for p in places
+    )
 
 
 def _details(connection, person_ids):
@@ -231,11 +261,13 @@ def log_sighting(person_id, now=None, similarity=None):
                 _last_logged[person["id"]] = moment
 
         if not throttled:
+            place_branch, place_address = current_place()
             connection.execute(
                 """
                 INSERT INTO sightings
-                    (id, person_id, device_id, site_id, seen_at, similarity, synced)
-                VALUES (?, ?, ?, ?, ?, ?, 0)
+                    (id, person_id, device_id, site_id, seen_at, similarity, synced,
+                     place_branch, place_address)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     str(uuid.uuid4()),
@@ -244,6 +276,8 @@ def log_sighting(person_id, now=None, similarity=None):
                     settings.SITE_ID,
                     settings.iso_utc(moment),
                     None if similarity is None else float(similarity),
+                    place_branch,
+                    place_address,
                 ),
             )
 
@@ -304,6 +338,7 @@ def list_attendance(day=None):
     with get_connection() as connection:
         rows = _aggregate(connection, start, end)
         details = _details(connection, [r["person_id"] for r in rows])
+        places = _places(connection, start, end)
 
         # Only people who were already registered on that day can be absent.
         registered_rows = connection.execute(
@@ -316,7 +351,10 @@ def list_attendance(day=None):
             (end,),
         ).fetchall()
 
-    present = [_row_to_dict(row, details.get(row["person_id"])) for row in rows]
+    present = [
+        {**_row_to_dict(row, details.get(row["person_id"])), "places": places.get(row["person_id"], [])}
+        for row in rows
+    ]
     present_ids = {row["person_id"] for row in rows}
     absent = [
         {
@@ -372,8 +410,12 @@ def export_attendance_csv(start=None, end=None):
                 lo, hi = settings.local_day_bounds(day)
                 rows = _aggregate(connection, lo, hi)
                 details = _details(connection, [r["person_id"] for r in rows])
+                places = _places(connection, lo, hi)
                 out.extend(
-                    (day.isoformat(), _row_to_dict(r, details.get(r["person_id"])))
+                    (
+                        day.isoformat(),
+                        {**_row_to_dict(r, details.get(r["person_id"])), "places": places.get(r["person_id"], [])},
+                    )
                     for r in rows
                 )
                 day += timedelta(days=1)
@@ -394,6 +436,9 @@ def export_attendance_csv(start=None, end=None):
             "hours_worked",
             "duration",
             "visits",
+            "home_branch",
+            "visitor",
+            "seen_at_branch",
         ]
     )
     for day_text, row in out:
@@ -408,6 +453,9 @@ def export_attendance_csv(start=None, end=None):
                 f"{row['seconds'] / 3600:.2f}",
                 row["duration"],
                 row["visits"],
+                _safe_cell(row["home_branch"]),
+                "yes" if row["visitor"] else "",
+                _safe_cell(_place_text(row["places"])),
             ]
         )
 

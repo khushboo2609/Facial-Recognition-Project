@@ -21,6 +21,20 @@ if settings.DB_FILE_OVERRIDE:
     DATABASE_FILE = Path(settings.DB_FILE_OVERRIDE)
     DATABASE_DIR = DATABASE_FILE.parent
 
+if settings.STORAGE_DIR_OVERRIDE:
+    STORAGE_DIR = Path(settings.STORAGE_DIR_OVERRIDE).expanduser().resolve()
+
+
+def stored_path(path):
+    """Text saved in the database for a file: relative to the project when the
+    file is inside it (as always), otherwise the full path. Both read back with
+    PROJECT_ROOT / text, because joining an absolute path keeps it."""
+    path = Path(path).resolve()
+    try:
+        return str(path.relative_to(PROJECT_ROOT))
+    except ValueError:
+        return str(path)
+
 
 
 @contextmanager
@@ -67,6 +81,14 @@ _IDENTITY_COLUMNS = {
     # The individual photos' embeddings (1 to 5 vectors of 512 float32, joined
     # together). `embedding` holds their average, which the cloud uses.
     "extra_embeddings": "BLOB",
+}
+
+
+# Where a sighting happened (branch, address and name of the computer that saw the person).
+_SIGHTING_COLUMNS = {
+    "place_branch": "TEXT NOT NULL DEFAULT ''",
+    "place_address": "TEXT NOT NULL DEFAULT ''",
+    "place_computer": "TEXT NOT NULL DEFAULT ''",
 }
 
 
@@ -196,6 +218,12 @@ def _ensure_columns(connection):
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_identities_dirty ON identities (dirty) WHERE dirty = 1"
     )
+    sighting_columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(sightings)")
+    }
+    for name, ddl in _SIGHTING_COLUMNS.items():
+        if name not in sighting_columns:
+            connection.execute(f"ALTER TABLE sightings ADD COLUMN {name} {ddl}")
 
 
 def get_meta(connection, key, default=None):
@@ -339,6 +367,34 @@ def current_branch():
     return " ".join((settings.BRANCH if value is None else value).split())
 
 
+def current_place():
+    """(branch, address) of this computer, as typed on the System page, else facialiq.env."""
+    with get_connection() as connection:
+        branch = get_meta(connection, "computer_branch")
+        address = get_meta(connection, "computer_address")
+    return (
+        " ".join((settings.BRANCH if branch is None else branch).split()),
+        " ".join((settings.COMPUTER_ADDRESS if address is None else address).split()),
+    )
+
+
+def backfill_sighting_places():
+    """Sightings made on this computer before places were recorded get this computer's
+    current branch and address."""
+    branch, address = current_place()
+    if not branch and not address:
+        return 0
+    device_id = get_device_id()
+    with get_connection() as connection:
+        before = connection.total_changes
+        connection.execute(
+            "UPDATE sightings SET place_branch = ?, place_address = ? "
+            "WHERE device_id = ? AND place_branch = '' AND place_address = ''",
+            (branch, address, device_id),
+        )
+        return connection.total_changes - before
+
+
 def backfill_home_branch(branch=None):
     """People registered on this computer before home branches existed get this
     computer's branch (and are uploaded once so the cloud learns it)."""
@@ -414,6 +470,9 @@ def initialize_database():
     homed = backfill_home_branch()
     if homed:
         logger.info("Set the home branch of %s existing people", homed)
+    placed = backfill_sighting_places()
+    if placed:
+        logger.info("Recorded the place of %s earlier sightings", placed)
 
     if moved or added:
         logger.info(

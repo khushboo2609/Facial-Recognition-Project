@@ -1,0 +1,50 @@
+TESTING A SECOND BRANCH ON ONE COMPUTER
+=======================================
+
+There are two ways. Use A first.
+
+A) YOUR REAL BRANCH + ONE TEST BRANCH  (START_REAL_PLUS_B.bat)
+--------------------------------------------------------------
+Before you start
+  1. Start your cloud the normal way (cloud_service_lite\START_CLOUD.bat, or Docker).
+  2. Start your real branch the normal way (START_BACKEND.bat and START_FRONTEND.bat).
+  3. On your real branch open "System & cloud" and make sure its branch name is set (for example JBM HQ).
+  4. Have the cloud's admin token ready (ADMIN_TOKEN in cloud_service_lite\cloud.env,
+     or in cloud_service\.env for Docker).
+
+Start:  double-click START_REAL_PLUS_B.bat. The first time it asks for the admin token (typing is hidden) and
+        creates a device key for "Test Branch B" in your cloud. It is remembered in branch_tests\keys_real.json.
+  Test Branch B   website http://127.0.0.2:5182   backend 127.0.0.2:8002
+  It has its own database and photos folder in branch_tests\B. Your real storage\ is not touched.
+  If a browser refuses the camera on 127.0.0.2, run:
+      arcface_env\Scripts\python.exe tools\two_branches.py --real-plus-b --same-ip
+
+Steps
+  1. On Test Branch B press "Run cloud check". It should say it reaches the cloud.
+  2. On your real branch's website, check that a real person is registered (or register one).
+  3. Open the Test Branch B website and let its camera see that person.
+     Test Branch B has never seen them, so it asks the cloud and shows them as a visitor from your real branch.
+  4. On Test Branch B open Attendance: the row shows the visitor label.
+  5. On the cloud dashboard, the computers list shows your real computer and Test Branch B (127.0.0.2:8002).
+  6. Register a person at Test Branch B: they appear in the cloud under "Test Branch B".
+
+When you finish (clean up the test data in your real cloud)
+  - On the Test Branch B website delete the people you registered there.
+  - Press Enter in the launcher window.
+  - In the cloud folder: python lite_admin.py list    then    python lite_admin.py revoke <device_id of Test Branch B>
+  - Delete the folder branch_tests.
+
+B) TWO TEST BRANCHES, SEPARATE TEST CLOUD  (START_TWO_BRANCHES.bat)
+--------------------------------------------------------------------
+Nothing real is used. Test cloud http://127.0.0.1:8090, site TEST-SITE, admin token test-admin-token.
+  Branch A   website http://127.0.0.1:5181   backend 127.0.0.1:8001
+  Branch B   website http://127.0.0.2:5182   backend 127.0.0.2:8002
+Register at A, show the face at B (visitor from Branch A), check Attendance, Run cloud check, the dashboard.
+Reset: close the windows and delete the folder branch_tests.
+
+If it does not work
+  - A window shows an error: read its last lines. Most often a port is already used by another program.
+  - Registering fails: the website shows a message under the camera. Note it, and also the last lines of the
+    backend window of that branch, and send both.
+  - Test Branch B says "unknown": wait 10 seconds so the cloud has the person, then look again.
+  - Nothing appears on the dashboard: check the cloud window is still open.

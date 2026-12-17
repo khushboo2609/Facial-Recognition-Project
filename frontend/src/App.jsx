@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 
+// VITE_API_BASE_URL=/api is used by the phone/tablet setup (the web server forwards /api to the backend).
 const API = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+// Kiosk mode: only the camera, full screen. Open the site with ?kiosk=1 or press "Kiosk mode".
+const KIOSK_AT_START = (() => {
+  try { return new URLSearchParams(window.location.search).get("kiosk") === "1"; } catch { return false; }
+})();
 
 // How often the live camera sends a frame for recognition (milliseconds).
 // Recognition runs on the CPU and takes roughly half a second per image,
@@ -91,7 +96,8 @@ function Icon({ children }) {
 }
 
 function App() {
-  const [page, setPage] = useState("dashboard");
+  const [page, setPage] = useState(KIOSK_AT_START ? "live" : "dashboard");
+  const [kiosk, setKiosk] = useState(KIOSK_AT_START);
   const [backend, setBackend] = useState("checking");
   const [health, setHealth] = useState(null);
   const [people, setPeople] = useState([]);
@@ -322,6 +328,53 @@ function App() {
     }
   }
 
+  // Kiosk mode: start the camera by itself, and keep the screen awake while it runs.
+  const kioskTried = useRef(false);
+  useEffect(() => {
+    if (kiosk && page === "live" && backend === "online" && !liveOn && !kioskTried.current) {
+      kioskTried.current = true;
+      startCamera();
+    }
+    if (!kiosk) kioskTried.current = false;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kiosk, page, backend, liveOn]);
+
+  useEffect(() => {
+    if (!liveOn || !("wakeLock" in navigator)) return undefined;
+    let lock = null;
+    let cancelled = false;
+    const take = async () => {
+      try {
+        lock = await navigator.wakeLock.request("screen");
+        if (cancelled) lock.release().catch(() => {});
+      } catch { /* not allowed (low battery, background tab): ignore */ }
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") take(); };
+    take();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
+      if (lock) lock.release().catch(() => {});
+    };
+  }, [liveOn]);
+
+  function enterKiosk() {
+    setKiosk(true);
+    try {
+      const el = document.documentElement;
+      if (el.requestFullscreen && !document.fullscreenElement) el.requestFullscreen().catch(() => {});
+    } catch { /* fullscreen not available (for example iPhone): ignore */ }
+  }
+
+  function exitKiosk() {
+    setKiosk(false);
+    try {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      if (KIOSK_AT_START) window.history.replaceState(null, "", window.location.pathname);
+    } catch { /* ignore */ }
+  }
+
   // Turn the camera off when leaving the Live camera page or closing the app.
   useEffect(() => {
     if (page !== "live") stopCamera();
@@ -338,9 +391,18 @@ function App() {
   const regStreamRef = useRef(null);
   const regRunRef = useRef(0); // changes whenever a guided capture is cancelled
   const [regPose, setRegPose] = useState(-1); // index into REG_POSES while capturing
+  const [regWarn, setRegWarn] = useState(""); // shown over the camera, e.g. "More than one person…"
+  const regWarnRef = useRef(""); // same text, readable inside the capture loop
+
+  function showRegWarn(text) {
+    regWarnRef.current = text;
+    setRegWarn(text);
+  }
 
   const stopRegisterCamera = useCallback(() => {
     regRunRef.current += 1; // cancels a capture in progress
+    regWarnRef.current = "";
+    setRegWarn("");
 
     if (regStreamRef.current) {
       regStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -395,14 +457,16 @@ function App() {
   }
 
   // Take one picture from the running camera. Resolves to a File (or null).
-  function grabRegisterFrame() {
+  // `maxWidth` makes a smaller picture (for the quick "who is in view" checks).
+  function grabRegisterFrame(maxWidth = 0) {
     const video = regVideoRef.current;
 
     if (!video || !video.videoWidth) return Promise.resolve(null);
 
+    const scale = maxWidth && video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
     const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
     canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
 
     return new Promise((resolve) =>
@@ -410,12 +474,51 @@ function App() {
         (blob) =>
           resolve(blob ? new File([blob], `webcam-${Date.now()}.jpg`, { type: "image/jpeg" }) : null),
         "image/jpeg",
-        0.92
+        scale < 1 ? 0.75 : 0.92
       )
     );
   }
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // Ask the backend whether a picture shows exactly one usable face.
+  // Returns null when it cannot answer (then nothing is blocked).
+  async function checkRegisterFile(file) {
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      return await request("/register/check", { method: "POST", body: form });
+    } catch {
+      return null;
+    }
+  }
+
+  // While the registration camera runs, keep watching for a second person.
+  useEffect(() => {
+    if (!regCamOn) return undefined;
+
+    let stopped = false;
+    let timer;
+
+    const tick = async () => {
+      const file = await grabRegisterFrame();
+      if (file && !stopped) {
+        const result = await checkRegisterFile(file);
+        if (!stopped && result) {
+          showRegWarn(result.status === "ok" ? "" : result.message);
+        }
+      }
+      if (!stopped) timer = setTimeout(tick, 900);
+    };
+
+    tick();
+
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [regCamOn]);
 
   function clearRegistrationPhotos() {
     setRegPhotos((previous) => {
@@ -432,7 +535,7 @@ function App() {
     });
   }
 
-  function addRegisterPhotos(fileList) {
+  async function addRegisterPhotos(fileList) {
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
 
@@ -446,16 +549,36 @@ function App() {
       return;
     }
 
+    if (registerInput.current) registerInput.current.value = "";
+
     setError("");
+    setNotice("Checking the photos…");
+
+    // A photo with more than one person, no face, or poor light or focus is turned away with a message.
+    const accepted = [];
+    const rejected = [];
+    const picked = files.slice(0, Math.max(0, MAX_PHOTOS - regPhotos.length));
+
+    for (const file of picked) {
+      const check = await checkRegisterFile(file);
+      if (check && check.status !== "ok") {
+        rejected.push(`${file.name}: ${check.message}`);
+      } else {
+        accepted.push(file);
+      }
+    }
+
     setNotice("");
 
-    setRegPhotos((previous) => {
-      const room = Math.max(0, MAX_PHOTOS - previous.length);
-      const added = files.slice(0, room).map((file) => ({ file, url: URL.createObjectURL(file) }));
-      return [...previous, ...added];
-    });
+    if (accepted.length > 0) {
+      setRegPhotos((previous) => {
+        const room = Math.max(0, MAX_PHOTOS - previous.length);
+        const added = accepted.slice(0, room).map((file) => ({ file, url: URL.createObjectURL(file) }));
+        return [...previous, ...added];
+      });
+    }
 
-    if (registerInput.current) registerInput.current.value = "";
+    if (rejected.length > 0) setError(rejected.join(" "));
   }
 
   // Guided capture: five photos, one pose each, with a 3-second countdown
@@ -472,14 +595,43 @@ function App() {
     for (let pose = 0; pose < REG_POSES.length; pose += 1) {
       setRegPose(pose);
 
-      for (let left = pose === 0 ? 4 : 3; left > 0; left -= 1) {
-        setRegCountdown(left);
-        await pause(1000);
+      let file = null;
+      let firstTry = true;
+
+      while (alive()) {
+        for (let left = pose === 0 && firstTry ? 4 : 3; left > 0; left -= 1) {
+          // The countdown waits while a second person is in the picture.
+          while (regWarnRef.current) {
+            setRegCountdown(0);
+            await pause(400);
+            if (!alive()) return;
+          }
+
+          setRegCountdown(left);
+          await pause(1000);
+          if (!alive()) return;
+        }
+
+        firstTry = false;
+        setRegCountdown(0);
+        file = await grabRegisterFrame();
         if (!alive()) return;
+        if (!file) break;
+
+        // Check the picture that was actually taken, then keep it or retake it.
+        const check = await checkRegisterFile(file);
+        if (!alive()) return;
+
+        if (check && check.status !== "ok") {
+          showRegWarn(check.message);
+          await pause(1500);
+          if (!alive()) return;
+          continue;
+        }
+
+        break;
       }
 
-      setRegCountdown(0);
-      const file = await grabRegisterFrame();
       if (!alive()) return;
 
       if (!file) {
@@ -867,9 +1019,9 @@ function App() {
 
   // Refresh the cloud numbers when the Overview is opened and every minute.
   useEffect(() => {
-    if (backend !== "online" || page !== "dashboard" || !syncStatus?.configured) return undefined;
+    if (backend !== "online" || (page !== "dashboard" && page !== "system") || !syncStatus?.configured) return undefined;
     loadCloudStats();
-    const timer = setInterval(loadCloudStats, 60000);
+    const timer = setInterval(loadCloudStats, 20000);
     return () => clearInterval(timer);
   }, [backend, page, syncStatus?.configured]);
 
@@ -880,7 +1032,11 @@ function App() {
     async function poll() {
       try {
         const data = await request("/sync/status");
-        if (!cancelled) setSyncStatus(data);
+        if (!cancelled) {
+          setSyncStatus(data);
+          // When the cloud cannot be reached, do not keep showing its old numbers as current.
+          if (data.configured && data.online === false) setCloudStats({ available: false, reason: "offline" });
+        }
       } catch {
         /* the API status indicator already shows problems */
       }
@@ -940,6 +1096,8 @@ function App() {
   // A photo or phone screen is never shown as a recognised person.
   const liveKnown = liveStatus === "recognized" && !liveSpoof;
   const livePoor = liveStatus === "poor_quality";
+  const liveCrowd = liveResult?.people > 1 && liveStatus !== "no_face";
+  const lastCrowdSpoken = useRef(0);
   const liveGreeting = liveKnown ? liveResult.remarks || `Welcome, ${liveResult.identity}` : "";
 
   // Say the hint out loud when the live result changes.
@@ -948,7 +1106,10 @@ function App() {
     if (livePoor) speak(liveResult.message);
     else if (liveStatus === "no_face") speak("No face in view. Move into the camera view.");
     else if (liveSpoof) speak("Fake face detected.");
-    else if (liveKnown) {
+    else if (liveCrowd && Date.now() - lastCrowdSpoken.current > 10000) {
+      lastCrowdSpoken.current = Date.now();
+      speak("More than one person in view. Please come one at a time.");
+    } else if (liveKnown) {
       // Greet each person once every 2 minutes, not on every camera frame.
       const key = liveResult.registered_id || liveResult.identity;
       const now = Date.now();
@@ -976,7 +1137,7 @@ function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${kiosk ? " kiosk" : ""}`}>
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark">F</div>
@@ -1150,7 +1311,7 @@ function App() {
               <section className="system-page">
                 <div className="panel system-panel">
                   <div className="panel-heading"><div><div className="eyebrow">SYSTEM</div><h2>Recognition engine</h2></div><span className={`pill ${backend}`}>{backend}</span></div>
-                  <div className="system-row"><span>API endpoint</span><strong>127.0.0.1:8000</strong></div>
+                  <div className="system-row"><span>API endpoint</span><strong>{API.startsWith("/") ? `${window.location.host}${API}` : API.replace(/^https?:\/\//, "")}</strong></div>
                   <div className="system-row"><span>Recognition model</span><strong>{health?.model || "buffalo_l"}</strong></div>
                   <div className="system-row"><span>Execution provider</span><strong>{health?.provider || "CPU"}</strong></div>
                   <div className="system-row"><span>Dataset gallery</span><strong>{health?.gallery_size ?? "—"}</strong></div>
@@ -1324,11 +1485,22 @@ function App() {
               <section className="recognition-layout">
                 <div className="panel form-panel">
                   <div className="panel-heading">
-                    <div><h2>Camera</h2><p>Only the largest face in view is identified.</p></div>
+                    <div><h2>Camera</h2><p>Only the closest face in view is identified. Please come one at a time.</p></div>
                     {liveOn && <span className="pill online">● Live</span>}
                   </div>
 
-                  <div className="live-stage">
+                  {kiosk && (
+                    <button type="button" className="kiosk-exit" onClick={exitKiosk}>✕ Exit kiosk</button>
+                  )}
+                  {kiosk && liveError && <div className="kiosk-error" role="alert">{liveError}</div>}
+                  <div
+                    className="live-stage"
+                    style={liveOn && liveFrame && liveFrame.w && liveFrame.h ? {
+                      aspectRatio: `${liveFrame.w} / ${liveFrame.h}`,
+                      width: `min(100%, calc(${kiosk ? 88 : 68}vh * ${liveFrame.w / liveFrame.h}))`,
+                      margin: "0 auto",
+                    } : undefined}
+                  >
                     <video
                       ref={videoRef}
                       className="live-video"
@@ -1349,6 +1521,12 @@ function App() {
                           {{ too_small: "↔", turned: "↻", too_dark: "☾", too_bright: "☀", too_blurry: "≋", low_confidence: "◌" }[liveResult.quality?.reason] || "◌"}
                         </span>
                         <strong>{livePoor ? liveResult.message : "No face in view. Move into the camera view."}</strong>
+                      </div>
+                    )}
+                    {liveOn && liveCrowd && (
+                      <div className="crowd-hint" role="status">
+                        <strong>⚠ {liveResult.people} people in view</strong>
+                        <span>Only the closest person is identified and marked. Please come one at a time.</span>
                       </div>
                     )}
                     {liveBox && (
@@ -1440,6 +1618,10 @@ function App() {
                       <small>Registered people recognised with similarity 0.50 or higher are marked present for today. Not used in dataset-only mode.{livenessRequired && " Anti-spoofing is ON: photos on a phone, tablet or paper are detected and do not count."}</small>
                     </span>
                   </label>
+
+                  {!kiosk && (
+                    <button type="button" className="secondary-button full-button kiosk-button" onClick={enterKiosk}>⛶  Kiosk mode (camera only, full screen)</button>
+                  )}
 
                   {liveOn ? (
                     <button type="button" className="secondary-button full-button" onClick={stopCamera}>■  Stop camera</button>
@@ -1610,19 +1792,52 @@ function App() {
                     <span>Start the Live camera with “Mark attendance” on, and registered people are recorded here.</span>
                   </div>
                 ) : (
-                  <div className="table-wrap"><table><thead><tr><th>Registry ID</th><th>Person</th><th>Address</th><th>First seen</th><th>Last seen</th><th>Hours</th><th>Visits</th>{attendanceSource === "cloud" && <th>Seen at</th>}</tr></thead><tbody>
-                    {attendance.present.map((row) => (
-                      <tr key={row.person_id}>
-                        <td><strong>{row.number ?? "—"}</strong></td>
-                        <td><div className="person-cell"><span className="person-avatar">{(row.name || "?").charAt(0).toUpperCase()}</span><strong>{row.name}</strong>{row.visitor && <span className="visitor-chip" title={row.home_branch ? `Home branch: ${row.home_branch}` : "From another branch"}>Visitor{row.home_branch ? ` · ${row.home_branch}` : ""}</span>}</div></td>
-                        <td>{row.address || "—"}</td>
-                        <td>{timeOf(row.first_seen)}</td>
-                        <td>{timeOf(row.last_seen)}</td>
-                        <td title={`${row.hours ?? 0} hours`}><strong>{row.duration || "0m"}</strong></td>
-                        <td>{row.visits}</td>
-                        {attendanceSource === "cloud" && <td title={(row.places || []).map((p) => `${p.branch || "No branch"} · ${p.computer}${p.address ? ` · ${p.address}` : ""}`).join("\n")}>{(row.places || []).length ? (row.places || []).map((p) => `${p.branch || "No branch"} · ${p.computer}`).join(", ") : "—"}</td>}
-                      </tr>
-                    ))}
+                  <div className="table-wrap"><table className="attendance-table"><thead><tr><th>Person</th><th>Visitor</th><th>Seen at</th><th>Time</th><th>Visits</th></tr></thead><tbody>
+                    {attendance.present.map((row) => {
+                      const places = row.places || [];
+                      const here = (syncStatus?.branch || "").trim().toLowerCase();
+                      const away = places.filter((p) => p.branch && p.branch.trim().toLowerCase() !== here);
+                      const awayNames = [...new Set(away.map((p) => p.branch))];
+                      const placeTip = places.map((p) => `${p.branch || "Unknown place"}${p.first_seen ? ` · ${timeOf(p.first_seen)}${p.last_seen && timeOf(p.last_seen) !== timeOf(p.first_seen) ? ` – ${timeOf(p.last_seen)}` : ""}` : ""}${p.computer ? ` · ${p.computer}` : ""}${p.address ? ` · ${p.address}` : ""}${p.count ? ` · ${p.count}×` : ""}`).join("\n");
+                      return (
+                        <tr key={row.person_id}>
+                          <td>
+                            <div className="person-cell">
+                              <span className="person-avatar">{(row.name || "?").charAt(0).toUpperCase()}</span>
+                              <div className="person-text">
+                                <strong>{row.name}</strong>
+                                <span className="cell-sub">ID {row.number ?? "—"}{row.address ? ` · ${row.address}` : ""}</span>
+                              </div>
+                            </div>
+                          </td>
+                          <td>
+                            {row.visitor ? (
+                              <span className="visitor-chip" title={row.home_branch ? `Home branch: ${row.home_branch}` : "From another branch"}>Visitor · from {row.home_branch || "another branch"}</span>
+                            ) : awayNames.length > 0 ? (
+                              <span className="away-chip" title={placeTip}>Also visited {awayNames.join(", ")}</span>
+                            ) : "—"}
+                          </td>
+                          <td title={placeTip}>
+                            {places.length === 0 ? "—" : places.map((p) => (
+                              <div className="place-line" key={`${p.branch}|${p.address}|${p.computer}`}>
+                                <strong>{p.branch || "Unknown place"}</strong>
+                                {p.first_seen && (
+                                  <span className="place-time">
+                                    {timeOf(p.first_seen)}{p.last_seen && timeOf(p.last_seen) !== timeOf(p.first_seen) ? ` – ${timeOf(p.last_seen)}` : ""}
+                                  </span>
+                                )}
+                                {(p.address || p.computer) && <span className="cell-sub">{[p.address, p.computer].filter(Boolean).join(" · ")}</span>}
+                              </div>
+                            ))}
+                          </td>
+                          <td title={`${row.hours ?? 0} hours`}>
+                            <strong>{timeOf(row.first_seen)} → {timeOf(row.last_seen)}</strong>
+                            <span className="cell-sub">{row.duration || "0m"} on site</span>
+                          </td>
+                          <td>{row.visits}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody></table></div>
                 )}
               </section>
@@ -1696,6 +1911,12 @@ function App() {
                             </div>
                           )}
                           {regCountdown > 0 && <div className="countdown" aria-live="assertive">{regCountdown}</div>}
+                          {regCamOn && regWarn && (
+                            <div className="people-warning" role="alert">
+                              <strong>⚠ {regWarn}</strong>
+                              {regPose >= 0 && <span>The countdown continues when the picture is good.</span>}
+                            </div>
+                          )}
                         </div>
 
                         <div className="webcam-actions">

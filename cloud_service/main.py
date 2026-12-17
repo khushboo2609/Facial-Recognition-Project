@@ -225,6 +225,7 @@ def stats(device: Device = Depends(current_device)):
         "devices": len(computers),
         "computers": [
             {
+                "id": c["id"],
                 "name": c["name"],
                 "branch": c["branch"],
                 "address": c["address"],
@@ -659,7 +660,9 @@ def sighting_changes(
         # With a branch: sightings of this branch's people (anywhere) or made at this branch's computers.
         rows = conn.execute(
             """
-            SELECT s.id, s.seq, s.person_id, s.device_id, s.seen_at, s.similarity
+            SELECT s.id, s.seq, s.person_id, s.device_id, s.seen_at, s.similarity,
+                   COALESCE(d.branch, '') AS dbranch, COALESCE(d.address, '') AS daddress,
+                   COALESCE(d.name, '') AS dname
             FROM sightings s
             LEFT JOIN identities i ON i.id = s.person_id
             LEFT JOIN devices d ON d.id = s.device_id
@@ -681,6 +684,10 @@ def sighting_changes(
                 "device_id": r["device_id"],
                 "seen_at": r["seen_at"].isoformat(),
                 "similarity": r["similarity"],
+                # where it happened, so the person's home branch can show it
+                "branch": r["dbranch"],
+                "address": r["daddress"],
+                "computer": r["dname"],
             }
             for r in rows
         ],
