@@ -63,6 +63,9 @@ CLOUD_LOOKUP = _get("FACIALIQ_CLOUD_LOOKUP", "1") != "0"
 
 # Optional override of where the SQLite file lives (used by tests).
 DB_FILE_OVERRIDE = _get("FACIALIQ_DB_FILE")
+# Optional folder for the registered people's photos. Empty = storage/registered_faces
+# inside the project. Give every branch that runs from the same project its own folder.
+STORAGE_DIR_OVERRIDE = _get("FACIALIQ_STORAGE_DIR")
 
 # Same person seen again within this many seconds is not stored again.
 SIGHTING_MIN_INTERVAL_SECONDS = int(_get("FACIALIQ_SIGHTING_INTERVAL", "30"))
@@ -92,6 +95,10 @@ DET_SIZE = max(160, min(960, (_int("FACIALIQ_DET_SIZE", 320) // 32) * 32))
 # Frames of poor quality are skipped before the slow steps (anti-spoofing,
 # attendance) and are explained to the person on screen.
 QUALITY_CHECK = _get("FACIALIQ_QUALITY_CHECK", "1") != "0"
+# Registration needs exactly one person in the picture. Another face counts as
+# a second person when its shorter side is at least this many pixels (so a tiny
+# face far in the background does not block registration). 0 turns the check off.
+REG_OTHER_FACE_PIXELS = _int("FACIALIQ_REG_OTHER_FACE_PIXELS", 50)
 MIN_FACE_PIXELS = _int("FACIALIQ_MIN_FACE_PIXELS", 60)       # shorter side of the face box
 MIN_DETECTION_SCORE = _float("FACIALIQ_MIN_DETECTION_SCORE", 0.5)
 MIN_SHARPNESS = _float("FACIALIQ_MIN_SHARPNESS", 25.0)      # lower = blurrier

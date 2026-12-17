@@ -9,19 +9,23 @@ import numpy as np
 
 from app import settings
 from app.database import (
+    STORAGE_DIR,
     branch_count,
     current_branch,
     get_connection,
     get_device_id,
     list_database_identities,
+    stored_path,
     vector_to_blob,
     vectors_to_blob,
 )
 from app.services import gallery
 from app.services.recognition import (
+    MANY_PEOPLE_MESSAGE,
     _largest_face,
     _unit_embedding,
     assess_quality,
+    count_people,
     load_recognition_resources,
 )
 
@@ -29,7 +33,6 @@ from app.services.recognition import (
 logger = logging.getLogger("facialiq")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-STORAGE_DIR = PROJECT_ROOT / "storage" / "registered_faces"
 
 
 def _safe_id(name):
@@ -185,8 +188,8 @@ def create_identity(name, embedding, image=None, address="", remarks="", extras=
                 if extra_image is not image:
                     cv2.imwrite(str(person_dir / f"face_{number}.jpg"), extra_image)
             np.save(person_dir / "embedding.npy", embedding)  # backup copy
-            image_path = str((person_dir / "face.jpg").relative_to(PROJECT_ROOT))
-            embedding_path = str((person_dir / "embedding.npy").relative_to(PROJECT_ROOT))
+            image_path = stored_path(person_dir / "face.jpg")
+            embedding_path = stored_path(person_dir / "embedding.npy")
 
         now = settings.iso_utc_ms()
         with get_connection() as connection:
@@ -259,6 +262,12 @@ def register_person_photos(name, images, address="", remarks=""):
 
         if not faces:
             raise ValueError(label + "No face detected. Try a clearer face image.")
+
+        # One person per photo: with two people in view the "largest face"
+        # could be the wrong one, or someone already registered.
+        people = count_people(faces)
+        if people > 1:
+            raise ValueError(label + MANY_PEOPLE_MESSAGE.format(n=people))
 
         face = _largest_face(faces)
 

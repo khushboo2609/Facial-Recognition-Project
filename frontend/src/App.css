@@ -357,6 +357,42 @@ td code { font-size: 10px; }
   line-height: 1.35; /* the camera box sets line-height 0 */
 }
 .pose-banner small { opacity: 0.75; }
+
+/* Live camera / attendance: more than one person in view */
+.crowd-hint {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: rgba(179, 38, 30, 0.92);
+  color: #fff;
+  text-align: center;
+  display: grid;
+  gap: 2px;
+  line-height: 1.35; /* the camera box sets line-height 0 */
+  font-size: 0.9rem;
+}
+.crowd-hint span { opacity: 0.88; font-size: 0.8rem; }
+
+/* Registration camera: more than one person in view */
+.people-warning {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  top: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(179, 38, 30, 0.92);
+  color: #fff;
+  text-align: center;
+  display: grid;
+  gap: 2px;
+  line-height: 1.35; /* the camera box sets line-height 0 */
+  font-size: 0.9rem;
+}
+.people-warning span { opacity: 0.85; font-size: 0.8rem; }
 .pose-banner strong { font-size: 1.05rem; }
 
 .photo-strip {
@@ -407,9 +443,9 @@ td code { font-size: 10px; }
 }
 .quality-icon { font-size: 1.5rem; line-height: 1; }
 
-.voice-pick { display: grid; gap: 6px; margin: 0 0 12px; }
+.voice-pick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0 0 12px; min-width: 0; max-width: 100%; }
 .voice-pick label { font-weight: 600; font-size: 0.9rem; }
-.voice-pick select { padding: 8px 10px; border-radius: 10px; border: 1px solid #d9dcec; background: #fff; font: inherit; }
+.voice-pick select { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; padding: 8px 10px; border-radius: 10px; border: 1px solid #d9dcec; background: #fff; font: inherit; font-size: 0.9rem; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 
 /* Attendance: this computer / whole cloud */
 .source-toggle { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
@@ -422,6 +458,14 @@ td code { font-size: 10px; }
 .place-buttons { display: flex; gap: 8px; margin-top: 6px; }
 
 .visitor-chip{margin-left:8px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:rgba(124,92,255,.14);color:#6a4be0;white-space:nowrap}
+.attendance-table td { vertical-align: top; padding-top: 12px; padding-bottom: 12px; }
+.attendance-table .visitor-chip { margin-left: 0; display: inline-block; }
+.away-chip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: rgba(245,158,11,.16); color: #a15c07; }
+.attendance-table .person-text { display: grid; gap: 1px; min-width: 0; }
+.attendance-table .cell-sub, .cell-sub { display: block; font-size: 10.5px; font-weight: 400; color: #8a8ea3; line-height: 1.35; }
+.place-line { display: grid; gap: 1px; margin-bottom: 8px; }
+.place-time { font-size: 11px; font-weight: 600; color: #6a4be0; }
+.place-line:last-child { margin-bottom: 0; }
 
 .system-page { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 20px; align-items: start; }
 .system-page .system-row strong { overflow-wrap: anywhere; text-align: right; }
@@ -443,3 +487,72 @@ td code { font-size: 10px; }
 .verify-row strong { display: block; font-size: 13px; } .verify-row span:not(.verify-mark) { display: block; color: #6b6e85; font-size: 12.5px; margin-top: 2px; overflow-wrap: anywhere; }
 .verify-mark { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 800; color: #fff; }
 .verify-mark.good { background: #12a06f; } .verify-mark.bad { background: #d92d20; } .verify-mark.info { background: #98a2b3; }
+
+/* ===== v21: phones, tablets, kiosk ===== */
+:root { --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px); }
+html { -webkit-text-size-adjust: 100%; }
+button, .nav-item, select { touch-action: manipulation; }
+
+@media (pointer: coarse) {
+  .primary-button, .secondary-button, .delete-button, .mode-option, .icon-button { min-height: 44px; }
+  .check-row { padding-block: 6px; }
+  input[type="range"] { min-height: 32px; }
+  select, .text-input { min-height: 44px; font-size: 16px; } /* 16px stops iOS zooming into fields */
+}
+
+@media (max-width: 760px) {
+  /* The menu moves to the bottom of the screen, where a thumb reaches it. */
+  .app-shell { padding-bottom: calc(64px + var(--safe-bottom)); }
+  .sidebar {
+    position: fixed; z-index: 40; left: 0; right: 0; bottom: 0; top: auto; width: 100%;
+    padding: 6px 8px calc(6px + var(--safe-bottom)); border: 0; border-top: 1px solid var(--border);
+    background: var(--surface, #fff); box-shadow: 0 -4px 16px #28284b14;
+  }
+  .brand { display: none; }
+  .navigation { gap: 4px; scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .navigation::-webkit-scrollbar { display: none; }
+  .nav-item {
+    flex-direction: column; justify-content: center; gap: 2px; min-width: 76px; min-height: 52px;
+    padding: 4px 8px; scroll-snap-align: start; text-align: center;
+  }
+  .nav-item span:not(.nav-icon) { font-size: 10px; white-space: normal; line-height: 1.15; max-width: 72px; }
+  .nav-icon { font-size: 18px; }
+  .topbar { height: calc(46px + var(--safe-top)); padding-top: var(--safe-top); }
+  .page-content { padding-top: 16px; }
+  .page-heading p { font-size: 13px; }
+  .eyebrow { display: none; }
+  .page-footer { display: none; }
+  .table-wrap { -webkit-overflow-scrolling: touch; }
+  .table-wrap table { min-width: 520px; }
+  .live-stage { border-radius: 10px; }
+}
+
+/* Tablet in portrait: keep the side menu but make it a little narrower. */
+@media (min-width: 761px) and (max-width: 1100px) {
+  .nav-item { min-height: 44px; }
+}
+
+/* Kiosk mode: only the camera, nothing else. */
+.kiosk .sidebar, .kiosk .topbar, .kiosk .page-heading, .kiosk .page-footer,
+.kiosk .privacy-note, .kiosk .recognition-layout > .form-panel > .panel-heading,
+.kiosk .recognition-layout > .form-panel > .field-group, .kiosk .recognition-layout > .form-panel > .check-row,
+.kiosk .recognition-layout > .form-panel > .voice-pick, .kiosk .recognition-layout > .form-panel > .primary-button,
+.kiosk .recognition-layout > .form-panel > .secondary-button, .kiosk .alert { display: none; }
+.kiosk .main-content { margin-left: 0; }
+.kiosk.app-shell { padding-bottom: 0; }
+.kiosk .page-content { max-width: none; padding: calc(8px + var(--safe-top)) 8px calc(8px + var(--safe-bottom)); }
+.kiosk .recognition-layout { display: block; }
+.kiosk .recognition-layout > .form-panel { padding: 0; border: 0; background: transparent; box-shadow: none; }
+.kiosk .result-panel { margin-top: 10px; }
+.kiosk-exit {
+  position: fixed; z-index: 60; top: calc(10px + var(--safe-top)); right: 10px; min-height: 40px;
+  padding: 0 14px; border: 0; border-radius: 999px; background: #000a; color: #fff;
+  font: inherit; font-size: 13px; font-weight: 700; backdrop-filter: blur(4px);
+}
+.kiosk-error {
+  display: block !important; margin: 0 0 8px; padding: 12px 120px 12px 14px; border-radius: 10px;
+  background: #fff1f2; color: #ad394b; font-weight: 600; font-size: 14px;
+}
+.kiosk .live-label { font-size: 15px; padding: 5px 10px; }
+
+.kiosk-button { margin-bottom: 10px; }

@@ -19,6 +19,7 @@ from app import settings
 from app.services import gallery, liveness, spoof_log, sync
 from app.services.recognition import (
     DEFAULT_THRESHOLD,
+    check_registration_frame,
     load_recognition_resources,
     recognize_image,
     evaluate_lfw_image,
@@ -240,6 +241,32 @@ async def register(
 
     try:
         return register_person_photos(name, images, address, remarks)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/register/check", tags=["Identity Management"])
+async def register_check(file: UploadFile = File(...)):
+    """Quick look at one picture before registering: one person, usable face?
+
+    Answers status ok / no_face / multiple / poor_quality with a message. The
+    Register page calls this while the camera runs to warn about extra people.
+    """
+    contents = await file.read()
+
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    if len(contents) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Image exceeds 10 MB.")
+
+    image = cv2.imdecode(np.frombuffer(contents, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+    if image is None:
+        raise HTTPException(status_code=400, detail="Could not decode the uploaded image.")
+
+    try:
+        return check_registration_frame(image)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -32,3 +32,6 @@ dataset/
 *.tgz
 *.tar
 *.tar.gz
+
+# local two-branch test data (contains test device keys)
+branch_tests/

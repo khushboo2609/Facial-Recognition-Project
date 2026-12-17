@@ -323,7 +323,7 @@ def stats(device: Device = Depends(current_device)):
         "last_sighting": _iso(seen["last_seen"]),
         "devices": len(computers),
         "computers": [
-            {"name": c["name"], "branch": c["branch"], "address": c["address"],
+            {"id": c["id"], "name": c["name"], "branch": c["branch"], "address": c["address"],
              "this_one": c["id"] == device.id, "last_seen": _iso(c["last_seen_at"]),
              "online": bool(c["last_seen_at"]) and (now - _dt(c["last_seen_at"])).total_seconds() < 120}
             for c in computers
@@ -716,7 +716,9 @@ def sighting_changes(since: int = Query(0, ge=0), limit: int = Query(2000, ge=1,
     with db() as conn:
         # With a branch: sightings of this branch's people (anywhere) or made at this branch's computers.
         rows = conn.execute(
-            """SELECT s.id, s.seq, s.person_id, s.device_id, s.seen_at, s.similarity FROM sightings s
+            """SELECT s.id, s.seq, s.person_id, s.device_id, s.seen_at, s.similarity,
+                      COALESCE(d.branch, '') AS dbranch, COALESCE(d.address, '') AS daddress,
+                      COALESCE(d.name, '') AS dname FROM sightings s
                LEFT JOIN identities i ON i.id = s.person_id
                LEFT JOIN devices d ON d.id = s.device_id
                WHERE s.site_id = ? AND s.seq > ? AND s.device_id <> ? AND (? IS NULL OR s.seen_at >= ?)
@@ -725,7 +727,9 @@ def sighting_changes(since: int = Query(0, ge=0), limit: int = Query(2000, ge=1,
                ORDER BY s.seq LIMIT ?""",
             (device.site_id, since, device.id, floor, floor, branch, branch, branch, limit)).fetchall()
     return {"items": [{"id": r["id"], "person_id": r["person_id"], "device_id": r["device_id"],
-                       "seen_at": _iso(r["seen_at"]), "similarity": r["similarity"]} for r in rows],
+                       "seen_at": _iso(r["seen_at"]), "similarity": r["similarity"],
+                       # where it happened, so the person's home branch can show it
+                       "branch": r["dbranch"], "address": r["daddress"], "computer": r["dname"]} for r in rows],
             "next": rows[-1]["seq"] if rows else since, "more": len(rows) == limit}
 
 
