@@ -93,6 +93,62 @@ def _largest_face(faces):
     )
 
 
+def count_people(faces):
+    """How many separate people are in the picture (for registration).
+
+    A face counts when the detector is reasonably sure and it is not tiny.
+    Returns 0 when the check is switched off (FACIALIQ_REG_OTHER_FACE_PIXELS=0),
+    in which case callers treat the picture as a single person.
+    """
+    minimum = settings.REG_OTHER_FACE_PIXELS
+    if minimum <= 0:
+        return 0
+
+    total = 0
+    for face in faces:
+        x1, y1, x2, y2 = (float(v) for v in face.bbox)
+        if float(getattr(face, "det_score", 1.0)) < settings.MIN_DETECTION_SCORE:
+            continue
+        if min(x2 - x1, y2 - y1) >= minimum:
+            total += 1
+    return total
+
+
+MANY_PEOPLE_MESSAGE = (
+    "More than one person is in the picture ({n} faces found). "
+    "Only one person should be in front of the camera while registering."
+)
+
+
+def check_registration_frame(image):
+    """Is this one picture fine to register from? Used for the live warning.
+
+    Returns {"status": "ok" | "no_face" | "multiple" | "poor_quality",
+             "people": n, "face_count": n, "message": text}.
+    """
+    if image is None or image.size == 0:
+        raise ValueError("The uploaded image is empty or invalid.")
+
+    model = load_recognition_resources()["model"]
+    faces = model.get(image)
+
+    if not faces:
+        return {"status": "no_face", "people": 0, "face_count": 0,
+                "message": "No face in view. Move into the camera view."}
+
+    people = count_people(faces)
+    if people > 1:
+        return {"status": "multiple", "people": people, "face_count": len(faces),
+                "message": MANY_PEOPLE_MESSAGE.format(n=people)}
+
+    problem = assess_quality(image, _largest_face(faces), allow_turn=True)
+    if problem:
+        return {"status": "poor_quality", "people": 1, "face_count": len(faces),
+                "message": problem["message"]}
+
+    return {"status": "ok", "people": 1, "face_count": len(faces), "message": "One person in view."}
+
+
 def _unit_embedding(face):
     embedding = np.asarray(face.embedding, dtype=np.float32)
     norm = np.linalg.norm(embedding)
@@ -224,6 +280,9 @@ def recognize_image(image, threshold=DEFAULT_THRESHOLD):
         "threshold": threshold,
         "detection_score": round(float(face.det_score), 4),
         "face_count": len(faces),
+        # People clearly in view (not tiny background faces). Only the largest
+        # face is identified, so with 2 or more the page warns "one at a time".
+        "people": max(1, count_people(faces)),
         "bbox": [round(float(v), 2) for v in face.bbox],
     }
 
@@ -353,6 +412,9 @@ def compare_galleries_image(
         "threshold": float(threshold),
         "detection_score": round(float(face.det_score), 4),
         "face_count": len(faces),
+        # People clearly in view (not tiny background faces). Only the largest
+        # face is identified, so with 2 or more the page warns "one at a time".
+        "people": max(1, count_people(faces)),
         "bbox": [round(float(v), 2) for v in face.bbox],
     }
 
