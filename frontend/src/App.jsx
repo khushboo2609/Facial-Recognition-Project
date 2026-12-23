@@ -12,6 +12,10 @@ const KIOSK_AT_START = (() => {
 // Recognition runs on the CPU and takes roughly half a second per image,
 // so values below about 1000 will not make results appear any faster.
 const LIVE_INTERVAL_MS = 1500;
+const IDLE_INTERVAL_MS = 2000; // slower checking while nobody is in front of the camera
+const IDLE_AFTER_EMPTY_FRAMES = 3; // empty frames in a row before the camera counts as idle
+const GREETING_GAP_MS = 300000; // the same person is greeted aloud at most once per 5 minutes
+const THANK_YOU_HOLD_MS = 2000; // a finished attendance stays on screen this long after the person leaves
 const MAX_PHOTOS = 5;
 // What the person is asked to do for each of the 5 registration photos.
 const REG_POSES = [
@@ -174,6 +178,7 @@ function App() {
   const [voiceRate, setVoiceRate] = useState(() => {
     try { return Number(localStorage.getItem("voiceRate")) || 1.15; } catch { return 1.15; }
   });
+  const idleState = useRef({ empty: 0, hadFace: false, lastKnownAt: 0, lastKnown: null });
   const lastGreeted = useRef({}); // person id -> time they were last greeted aloud
   // Spoken only (never shown). Before 12:00: "Anna, good morning".
   // Later in the day: "Anna, authorized". Then the remarks typed at
@@ -221,6 +226,7 @@ function App() {
     setLiveOn(false);
     setLiveResult(null);
     setLiveFrame(null);
+    idleState.current = { empty: 0, hadFace: false, lastKnownAt: 0, lastKnown: null };
   }, []);
 
   async function runLiveLoop() {
@@ -266,7 +272,26 @@ function App() {
           );
 
           if (!alive()) break;
-          setLiveResult(data);
+          const idle = idleState.current;
+          if (data?.status === "no_face") {
+            idle.empty += 1;
+            // Just after a successful attendance, keep the "Thank you" result on
+            // screen for a few seconds instead of flipping straight to "no face".
+            const holding = idle.lastKnown && Date.now() - idle.lastKnownAt < THANK_YOU_HOLD_MS;
+            if (!holding) {
+              idle.lastKnown = null;
+              setLiveResult(data);
+            }
+          } else {
+            idle.empty = 0;
+            if (data?.status === "recognized" && data?.liveness?.status !== "spoof") {
+              idle.lastKnown = data;
+              idle.lastKnownAt = Date.now();
+            } else {
+              idle.lastKnown = null;
+            }
+            setLiveResult(data);
+          }
           setLiveFrame({ w: canvas.width, h: canvas.height });
           setLiveError("");
         } catch (err) {
@@ -277,7 +302,10 @@ function App() {
 
       // Wait for the rest of the interval. The next frame is only sent after
       // the previous request finished, so requests never pile up.
-      const wait = Math.max(0, LIVE_INTERVAL_MS - (Date.now() - startedAt));
+      // While the room is empty the camera checks less often, which saves battery
+      // and keeps a tablet cool when the camera stays on all day.
+      const every = idleState.current.empty >= IDLE_AFTER_EMPTY_FRAMES ? IDLE_INTERVAL_MS : LIVE_INTERVAL_MS;
+      const wait = Math.max(0, every - (Date.now() - startedAt));
       await new Promise((resolve) => {
         state.timer = setTimeout(resolve, wait);
       });
@@ -1103,17 +1131,28 @@ function App() {
   // Say the hint out loud when the live result changes.
   useEffect(() => {
     if (!liveOn || !liveResult) return;
+    const idle = idleState.current;
+    if (liveStatus === "no_face") {
+      // An empty room is silent. Only if someone stepped up and walked away
+      // without finishing is it said once.
+      if (idle.hadFace) {
+        idle.hadFace = false;
+        speak("No face in view. Move into the camera view.");
+      }
+      return;
+    }
+    // Someone is in front of the camera and has not finished yet.
+    idle.hadFace = livePoor || liveSpoof;
     if (livePoor) speak(liveResult.message);
-    else if (liveStatus === "no_face") speak("No face in view. Move into the camera view.");
-    else if (liveSpoof) speak("Fake face detected.");
+    else if (liveSpoof) speak("Please show your real face to the camera.");
     else if (liveCrowd && Date.now() - lastCrowdSpoken.current > 10000) {
       lastCrowdSpoken.current = Date.now();
       speak("More than one person in view. Please come one at a time.");
     } else if (liveKnown) {
-      // Greet each person once every 2 minutes, not on every camera frame.
+      // Greet each person once every 5 minutes, not on every camera frame.
       const key = liveResult.registered_id || liveResult.identity;
       const now = Date.now();
-      if (now - (lastGreeted.current[key] || 0) > 120000) {
+      if (now - (lastGreeted.current[key] || 0) > GREETING_GAP_MS) {
         lastGreeted.current[key] = now;
         speak(spokenGreeting(liveResult.identity, (liveResult.remarks || "").trim()));
       }
@@ -1515,12 +1554,17 @@ function App() {
                         <span>Press Start camera and allow access when your browser asks.</span>
                       </div>
                     )}
-                    {liveOn && (livePoor || liveStatus === "no_face") && (
+                    {liveOn && livePoor && (
                       <div className="quality-hint" role="status">
                         <span className="quality-icon">
                           {{ too_small: "↔", turned: "↻", too_dark: "☾", too_bright: "☀", too_blurry: "≋", low_confidence: "◌" }[liveResult.quality?.reason] || "◌"}
                         </span>
-                        <strong>{livePoor ? liveResult.message : "No face in view. Move into the camera view."}</strong>
+                        <strong>{liveResult.message}</strong>
+                      </div>
+                    )}
+                    {liveOn && liveStatus === "no_face" && (
+                      <div className="ready-hint" role="status">
+                        <strong>Ready. Step up to mark attendance.</strong>
                       </div>
                     )}
                     {liveOn && liveCrowd && (
@@ -1532,7 +1576,7 @@ function App() {
                     {liveBox && (
                       <div className={`live-box ${liveSpoof ? "spoof" : liveKnown ? "known" : "unknown"}`} style={liveBox}>
                         <span className="live-label">
-                          {liveSpoof ? "⚠ Fake face" : livePoor ? "" : liveKnown ? `${liveResult.person_number ? `#${liveResult.person_number} ` : ""}${liveResult.identity}` : "Unknown"}
+                          {liveSpoof ? "⚠ Fake person" : livePoor ? "" : liveKnown ? `${liveResult.person_number ? `#${liveResult.person_number} ` : ""}${liveResult.identity}` : "Unknown"}
                           {typeof liveResult.similarity === "number" && !liveSpoof && ` · ${liveResult.similarity.toFixed(2)}`}
                         </span>
                       </div>
@@ -1661,8 +1705,8 @@ function App() {
                       <div className={`result-banner ${liveSpoof ? "spoof" : liveKnown ? "known" : liveStatus === "unknown" ? "unknown" : "neutral"}`}>
                         <span className="result-symbol">{liveSpoof ? "⚠" : liveKnown ? "✓" : liveStatus === "unknown" ? "?" : "!"}</span>
                         <div>
-                          <strong>{liveSpoof ? "Fake face detected" : liveKnown ? "Face recognized" : liveStatus === "unknown" ? "Unknown identity" : liveStatus === "no_face" ? "No face in view" : livePoor ? "Adjust the camera view" : "Checking…"}</strong>
-                          <span>{liveSpoof ? "This looks like a photo or a screen, not a live person. It is not counted." : liveStatus === "no_face" ? "Move into the camera view." : livePoor ? liveResult.message : liveKnown ? liveGreeting : liveResult.reason === "ambiguous" ? liveResult.message : "No accepted identity."}</span>
+                          <strong>{liveSpoof ? "Fake person detected" : liveKnown ? "Face recognized" : liveStatus === "unknown" ? "Unknown identity" : liveStatus === "no_face" ? "Ready" : livePoor ? "Adjust the camera view" : "Checking…"}</strong>
+                          <span>{liveSpoof ? "This looks like a photo or a screen, not a live person. It is not counted." : liveStatus === "no_face" ? "Waiting for the next person. Step up to the camera." : livePoor ? liveResult.message : liveKnown ? liveGreeting : liveResult.reason === "ambiguous" ? liveResult.message : "No accepted identity."}</span>
                         </div>
                       </div>
                       <div className="result-identity"><span>IDENTITY</span><strong>{liveSpoof ? "Not accepted" : liveResult.identity ? `${liveResult.person_number ? `#${liveResult.person_number} · ` : ""}${liveResult.identity}` : "Not identified"}</strong></div>
